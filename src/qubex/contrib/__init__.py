@@ -126,6 +126,11 @@ from .experiment.simultaneous_coherence_measurement import (
 from .experiment.simultaneous_qubit_spectroscopy import (
     simultaneous_qubit_spectroscopy,
 )
+from .experiment.soft_readout import (
+    SoftReadoutCalibrationResult,
+    analyze_soft_readout,
+    calibrate_soft_readout,
+)
 from .experiment.spin_lock_relaxation import (
     spin_lock_relaxation,
     spin_lock_relaxation_spectroscopy,
@@ -149,15 +154,18 @@ from .experiment.thermal_excitation_characterization import (
 __all__ = [
     "GefPopulationCalibration",
     "GefPopulationFit",
+    "SoftReadoutCalibrationResult",
     "analyze_chevron_matched_transform",
     "analyze_gef_relaxation",
     "analyze_paired_irb",
     "analyze_readout_mist",
+    "analyze_soft_readout",
     "calibrate_cr_pi_pulse",
     "calibrate_gef_population",
     "calibrate_gf_hpi_pulse",
     "calibrate_gf_pi_pulse",
     "calibrate_gf_pulse",
+    "calibrate_soft_readout",
     "characterize_coarse_readout_parameters",
     "characterize_cr_dissipation",
     "characterize_gef_relaxation",
