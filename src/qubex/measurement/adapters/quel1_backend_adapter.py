@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -48,6 +49,22 @@ def _as_read_only_array(data: object) -> np.ndarray:
     array = np.asarray(data).view()
     array.setflags(write=False)
     return array
+
+
+def _is_silent_gen_sequence(sequence: object) -> bool:
+    """Return whether a generator sequence carries only zero-valued samples."""
+    sub_sequences = getattr(sequence, "sub_sequences", None)
+    if not sub_sequences:
+        return False
+    for sub_sequence in sub_sequences:
+        real = getattr(sub_sequence, "real", None)
+        imag = getattr(sub_sequence, "imag", None)
+        if real is None or imag is None:
+            return False
+        # NaN is truthy for np.any, so non-finite waveforms are never silent.
+        if np.any(real) or np.any(imag):
+            return False
+    return True
 
 
 def _scale_line_const(
@@ -407,6 +424,11 @@ class Quel1MeasurementBackendAdapter:
             target: resource_map_by_lookup_target[lookup_target]
             for target, lookup_target in resource_lookup_target_by_target.items()
         }
+        gen_sampled_sequence, resource_map = self._omit_silent_gen_sequences(
+            gen_sampled_sequence=gen_sampled_sequence,
+            cap_sampled_sequence=cap_sampled_sequence,
+            resource_map=resource_map,
+        )
         payload = Quel1ExecutionPayload(
             gen_sampled_sequence=gen_sampled_sequence,
             cap_sampled_sequence=cap_sampled_sequence,
@@ -528,6 +550,160 @@ class Quel1MeasurementBackendAdapter:
             device_config=device_config,
             measurement_config=measurement_config,
         )
+
+    def _omit_silent_gen_sequences(
+        self,
+        *,
+        gen_sampled_sequence: dict[str, GenSampledSequenceProtocol],
+        cap_sampled_sequence: Mapping[str, CapSampledSequenceProtocol],
+        resource_map: dict[str, list[dict[str, Any]]],
+    ) -> tuple[
+        dict[str, GenSampledSequenceProtocol],
+        dict[str, list[dict[str, Any]]],
+    ]:
+        """
+        Drop silent generator targets that are not needed for capture triggering.
+
+        A silent target has an all-zero waveform and emits no RF, but it still
+        pulls its box into execution. On multi-box setups that forces the
+        synchronized multi-box path even for readout-only schedules. A silent
+        target is kept when it provides an explicit trigger AWG for an active
+        capture port, or when it is the only AWG left on a capture box (the
+        driver triggers each capture unit from an AWG on the same box). When
+        resource placement cannot be resolved, nothing is dropped.
+        """
+        candidates = [
+            target
+            for target, sequence in gen_sampled_sequence.items()
+            if target not in cap_sampled_sequence and _is_silent_gen_sequence(sequence)
+        ]
+        if not candidates or not cap_sampled_sequence:
+            return gen_sampled_sequence, resource_map
+
+        placement = self._resolve_resource_placement(resource_map)
+        if placement is None:
+            return gen_sampled_sequence, resource_map
+        input_ports_by_target, output_awgs_by_target = placement
+
+        capture_ports: set[tuple[str, Any]] = set()
+        for target in cap_sampled_sequence:
+            ports = input_ports_by_target.get(target)
+            if not ports:
+                return gen_sampled_sequence, resource_map
+            capture_ports.update(ports)
+
+        required_trigger_awgs = self._resolve_required_trigger_awgs(capture_ports)
+        if required_trigger_awgs is None:
+            return gen_sampled_sequence, resource_map
+
+        omitted = [
+            target
+            for target in candidates
+            if output_awgs_by_target.get(target)
+            and required_trigger_awgs.isdisjoint(output_awgs_by_target[target])
+        ]
+        for box_name in sorted({box_name for box_name, _ in capture_ports}):
+            if any(
+                awg[0] == box_name
+                for target in gen_sampled_sequence
+                if target not in omitted
+                for awg in output_awgs_by_target.get(target, ())
+            ):
+                continue
+            for target in omitted:
+                if any(awg[0] == box_name for awg in output_awgs_by_target[target]):
+                    omitted.remove(target)
+                    break
+
+        if not omitted:
+            return gen_sampled_sequence, resource_map
+        omitted_set = set(omitted)
+        return (
+            {
+                target: sequence
+                for target, sequence in gen_sampled_sequence.items()
+                if target not in omitted_set
+            },
+            {
+                target: mappings
+                for target, mappings in resource_map.items()
+                if target not in omitted_set
+            },
+        )
+
+    def _resolve_resource_placement(
+        self,
+        resource_map: Mapping[str, list[dict[str, Any]]],
+    ) -> (
+        tuple[
+            dict[str, set[tuple[str, Any]]],
+            dict[str, set[tuple[str, Any, int]]],
+        ]
+        | None
+    ):
+        """
+        Split resource-map entries into capture ports and generator AWGs.
+
+        Port direction is resolved through the connected box pool, matching
+        how the QuEL-1 sequencer splits the same resource map. Returns `None`
+        when placement cannot be resolved.
+        """
+        try:
+            boxpool = self._backend_controller.boxpool
+            port_sets: dict[str, tuple[set[Any], set[Any]]] = {}
+            input_ports: dict[str, set[tuple[str, Any]]] = {}
+            output_awgs: dict[str, set[tuple[str, Any, int]]] = {}
+            for target, mappings in resource_map.items():
+                for mapping in mappings:
+                    box_name = mapping["box"].box_name
+                    port = mapping["port"].port
+                    channel = mapping["channel_number"]
+                    if box_name not in port_sets:
+                        box = boxpool.get_box(box_name)[0]
+                        port_sets[box_name] = (
+                            set(box.get_input_ports()),
+                            set(box.get_output_ports()),
+                        )
+                    box_inputs, box_outputs = port_sets[box_name]
+                    if port in box_inputs:
+                        input_ports.setdefault(target, set()).add((box_name, port))
+                    elif port in box_outputs:
+                        output_awgs.setdefault(target, set()).add(
+                            (box_name, port, channel)
+                        )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        return input_ports, output_awgs
+
+    def _resolve_required_trigger_awgs(
+        self,
+        capture_ports: set[tuple[str, Any]],
+    ) -> set[tuple[str, Any, int]] | None:
+        """
+        Resolve explicit trigger AWGs configured for active capture ports.
+
+        Both the system config database and the connected system trigger
+        tables are consulted because the serial and parallel execution paths
+        read different ones. Returns `None` when the database is unavailable.
+        """
+        # Driver protocols do not declare `trigger`; read it dynamically.
+        backend_controller = cast(Any, self._backend_controller)
+        try:
+            trigger_tables: list[Mapping[Any, Any]] = [
+                backend_controller.qubecalib.sysdb.trigger
+            ]
+        except (AttributeError, ValueError):
+            return None
+        with contextlib.suppress(AttributeError, ValueError):
+            trigger_tables.append(backend_controller.quel1system.trigger)
+        required: set[tuple[str, Any, int]] = set()
+        for table in trigger_tables:
+            for capture_port in capture_ports:
+                awg = table.get(capture_port)
+                if awg is not None:
+                    box_name, port, channel = awg
+                    required.add((box_name, port, channel))
+        return required
 
     def _resolve_resource_lookup_target(self, target: str) -> str:
         """Resolve target name used to look up QuEL system resource-map entries."""
