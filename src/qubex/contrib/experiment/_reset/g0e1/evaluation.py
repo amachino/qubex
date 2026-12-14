@@ -21,11 +21,12 @@ from qubex.contrib.experiment.gef_population_estimation import (
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
 
+from .parameters import _load_reset_parameters
 from .pulses import (
     _build_reset_schedule,
+    _calibrated_reset_tone,
     _configured_reset_target,
     _ge_pi_pulse,
-    _load_reset_parameters,
     _prepare_reset_target,
     _validate_gef_carriers,
 )
@@ -82,7 +83,7 @@ def evaluate_g0e1_reset(
     enable_tqdm : bool, optional
         Whether to show GEF acquisition progress.
     plot : bool, optional
-        Whether to display the returned population figure.
+        Whether to display the population sweep and final population heatmap.
 
     Returns
     -------
@@ -90,8 +91,13 @@ def evaluate_g0e1_reset(
         Population trajectories indexed by drive duration, prepared state (`g`, `e`),
         and measured state (`g`, `e`, `f`). The state axes are recorded in
         `prepared_state_order` and `state_order`. Includes endpoint standard
-        errors, residual excitation, reusable GEF calibration, and a log-time
-        figure. At zero drive duration, the prepared state is measured immediately.
+        errors, residual excitation, reusable GEF calibration, and a figure with
+        a linear duration axis. At zero drive duration, the prepared state is
+        measured immediately.
+        `get_figure("final_populations")` returns the endpoint heatmap.
+        When requested, `data["off_reference"]` contains the drive-off populations
+        and their standard errors, ordered by prepared state and measured state.
+        It also contains bootstrap results when `final_n_bootstrap` is positive.
 
     Notes
     -----
@@ -118,7 +124,7 @@ def evaluate_g0e1_reset(
         target, calibration, options.final_n_bootstrap
     )
 
-    parameters = _load_reset_parameters(exp, target, path)
+    parameters = _load_reset_parameters(exp.config_loader.system_id, target, path)
     measurement = exp.measurement
     period = measurement.sampling_period
     durations = _drive_durations(
@@ -130,10 +136,18 @@ def evaluate_g0e1_reset(
     )
     pi = _ge_pi_pulse(exp, ge.label)
     word_length = measurement.constraint_profile.word_length_samples
+    tone = _calibrated_reset_tone(
+        exp,
+        backend,
+        reset_label,
+        parameters.g0e1_frequency_ghz,
+        parameters.g0e1_amplitude,
+        period,
+    )
     resets = [
         _build_reset_schedule(
             ge.label,
-            reset_label,
+            tone,
             parameters,
             pi,
             period,

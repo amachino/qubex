@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from qxpulse import Blank, FlatTop
+from qxpulse import Blank, FlatTop, Waveform
 
 from qubex.measurement import MeasurementPulseFactory
 from qubex.measurement.measurement_defaults import (
@@ -16,6 +16,30 @@ from qubex.measurement.measurement_defaults import (
     DEFAULT_READOUT_RAMP_TIME,
 )
 from qubex.system import ControlParameters, Mux
+
+
+def test_factory_uses_the_bound_sampling_period(monkeypatch) -> None:
+    """Readout and pump waveforms use the backend grid after the default changes."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 2.0)
+    factory = MeasurementPulseFactory(
+        control_params=cast(ControlParameters, SimpleNamespace()),
+        mux_dict={},
+        sampling_period=0.4,
+    )
+
+    readout = factory.readout_pulse(
+        "RQ00",
+        duration=16.0,
+        amplitude=0.1,
+        pre_margin=4.0,
+        post_margin=4.0,
+        ramp_time=4.0,
+    )
+    pump = factory.pump_pulse(0, duration=24.0, amplitude=0.1, ramp_time=4.0)
+
+    assert readout.sampling_period == pump.sampling_period == 0.4
+    assert all(waveform.sampling_period == 0.4 for waveform in readout.waveforms)
+    assert readout.length == pump.length == 60
 
 
 def test_readout_pulse_uses_defaults_from_control_params() -> None:

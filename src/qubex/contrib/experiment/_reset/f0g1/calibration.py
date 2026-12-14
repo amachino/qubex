@@ -14,8 +14,10 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import curve_fit
 
 from qubex.contrib.experiment._reset.calibration import (
+    _DEFAULT_DECAY_FACTORS,
     _DEFAULT_N_SHOTS,
     _CalibrationAcquisition,
+    _decay_factors,
     _decay_time,
     _grid,
     _peak_index,
@@ -24,15 +26,16 @@ from qubex.contrib.experiment._reset.calibration import (
     _Sweep,
     _sweep_figures,
     _UnresolvedCalibration,
-    _update_reset_file,
 )
-from qubex.contrib.experiment._reset.support import (
+from qubex.contrib.experiment._reset.quel3 import (
+    _prepare_reset_targets,
+    _validate_instrument,
+)
+from qubex.contrib.experiment._reset.waveforms import (
     _append_reset,
     _build_drive_block,
     _grid_duration,
-    _prepare_reset_targets,
     _ResetTone,
-    _validate_instrument,
 )
 from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
@@ -41,13 +44,15 @@ from qubex.contrib.experiment.gef_population_estimation import (
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
 
+from .parameters import (
+    _load_or_create_reset_file,
+    _reset_path,
+    _ResetParameters,
+    _save_reset_calibration,
+)
 from .pulses import (
     _configured_backend,
     _preparations,
-    _read_reset_file,
-    _reset_path,
-    _ResetFile,
-    _ResetParameters,
     _validate_diagnostic_carriers,
 )
 
@@ -56,7 +61,6 @@ _F0G1_FINE_OFFSETS = tuple(x / 1000 for x in range(-10, 11))
 _EF_COARSE_OFFSETS = tuple(x / 1000 for x in range(-60, 13, 4))
 _EF_FINE_OFFSETS = tuple(x / 4000 for x in range(-16, 17))
 _EF_REFINEMENT_OFFSETS = (-0.000375, -0.000125, 0.000125, 0.000375)
-_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
 _SWEEP_GROUPS = {
     "f0g1_frequency": ("f0g1_coarse", "f0g1_fine"),
     "f0g1_decay": ("f0g1_decay",),
@@ -240,23 +244,18 @@ def _measure_f0g1_decay(
     factors: NDArray[np.float64],
 ) -> float:
     """Resolve the population time constant at the selected f0g1 frequency."""
-    durations = np.unique(
-        [run.duration(duration * scale) if scale else 0.0 for scale in factors]
-    )
-    if durations.size < 4:
-        raise _UnresolvedCalibration(
-            "f0g1_decay: too few distinct durations on the sample grid."
-        )
+    stage = "f0g1_decay"
+    durations = run.decay_durations(duration, factors, stage)
     return _decay_time(
         run.measure(
-            "f0g1_decay",
+            stage,
             "f",
             durations,
             "Drive duration (ns)",
             [(float(time), (tone,)) for time in durations],
         ),
         0,
-        "f0g1_decay",
+        stage,
     )
 
 
@@ -273,7 +272,7 @@ def calibrate_f0g1_drive(
     f0g1_fine_offsets_ghz: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
     f0g1_fine_duration_bounds_ns: tuple[float, float] = (128, 2048),
-    f0g1_decay_duration_factors: ArrayLike = _DECAY_FACTORS,
+    f0g1_decay_duration_factors: ArrayLike = _DEFAULT_DECAY_FACTORS,
     calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
     calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
@@ -302,8 +301,9 @@ def calibrate_f0g1_drive(
     f0g1_fine_target_population, f0g1_fine_duration_bounds_ns : float, tuple
         Desired ground population and allowed interval for fine pulse duration.
     f0g1_decay_duration_factors : array_like
-        Multipliers of the fine duration. Zero gives a drive-off point with
-        the same post-drive wait.
+        Multipliers of the fine duration. Zero measures a drive-off reference
+        with the same post-drive wait. The fit uses at least four distinct
+        positive durations on the sample grid.
     calibration : Mapping | None
         Optional reusable GEF calibration keyed by qubit.
     n_shots, calibration_n_shots : int
@@ -323,7 +323,7 @@ def calibrate_f0g1_drive(
     -----
     May deploy a reset-tone alias and acquire a GEF calibration. Acquires
     shots with automatic reset temporarily off. Temporary frequency overrides
-    on the calibrated GE, EF, or readout channels raise an error.
+    on the f0g1, GE, EF, or readout channels raise an error.
     """
     amplitude = _positive("f0g1_amplitude", f0g1_amplitude)
     if amplitude >= 1:
@@ -333,13 +333,11 @@ def calibrate_f0g1_drive(
     coarse_offsets = _grid("f0g1_coarse_offsets_ghz", f0g1_coarse_offsets_ghz)
     fine_offsets = _grid("f0g1_fine_offsets_ghz", f0g1_fine_offsets_ghz, 5)
     bounds = _grid("f0g1_fine_duration_bounds_ns", f0g1_fine_duration_bounds_ns, 2)
-    factors = _grid("f0g1_decay_duration_factors", f0g1_decay_duration_factors, 4)
-    if bounds.size != 2 or bounds[0] <= 0 or factors[0] < 0:
-        raise ValueError(
-            "Fine duration bounds must be positive and decay factors nonnegative."
-        )
+    if bounds.size != 2 or bounds[0] <= 0:
+        raise ValueError("Fine duration bounds must contain two positive values.")
+    factors = _decay_factors("f0g1_decay_duration_factors", f0g1_decay_duration_factors)
 
-    _validate_diagnostic_carriers(exp, [target])
+    _validate_diagnostic_carriers(exp, [target], extra_channels=(f"{target}-f0g1",))
     run = _CalibrationRun(
         exp,
         target,
@@ -505,27 +503,6 @@ def _calibrate_ef_tone(
     return _gaussian_center(fine, _peak_index(fine, 0, "ef_fine"))
 
 
-def _load_or_create_reset_file(destination: Path, system_id: str) -> _ResetFile:
-    """Allow a new output file while validating the identity of existing data."""
-    try:
-        return _read_reset_file(destination, system_id)
-    except FileNotFoundError:
-        return _ResetFile(schema_version=1, system_id=system_id, data={})
-
-
-def _save_reset_calibration(
-    destination: Path, system_id: str, target: str, parameters: _ResetParameters
-) -> None:
-    """Merge one qubit into the validated reset file."""
-
-    def update() -> dict[str, object]:
-        document = _load_or_create_reset_file(destination, system_id)
-        document.data[target] = parameters
-        return document.model_dump()
-
-    _update_reset_file(destination, update)
-
-
 def calibrate_f0g1_reset(
     exp: Experiment,
     target: str,
@@ -542,7 +519,7 @@ def calibrate_f0g1_reset(
     f0g1_fine_offsets_ghz: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
     f0g1_fine_duration_bounds_ns: tuple[float, float] = (128, 2048),
-    f0g1_decay_duration_factors: ArrayLike = _DECAY_FACTORS,
+    f0g1_decay_duration_factors: ArrayLike = _DEFAULT_DECAY_FACTORS,
     ef_reset_rabi_scale: float = 1.0,
     ef_coarse_rabi_frequency_ghz: float = 0.004,
     ef_coarse_offsets_ghz: ArrayLike = _EF_COARSE_OFFSETS,
@@ -597,11 +574,14 @@ def calibrate_f0g1_reset(
     Single-tone and acquisition options follow `calibrate_f0g1_drive()`.
     May deploy reset-tone aliases. Limits both ef amplitudes to the remaining
     port budget and merges the target entry into the YAML on success.
+    Temporary frequency overrides on either reset tone raise an error.
     """
     _configured_backend(exp, target)
-    _validate_diagnostic_carriers(exp, [target])
+    _validate_diagnostic_carriers(
+        exp, [target], extra_channels=(f"{target}-f0g1", f"{target}-ef-reset")
+    )
     system_id = exp.config_loader.system_id
-    destination = _reset_path(exp, path).resolve()
+    destination = _reset_path(system_id, path).resolve()
     _load_or_create_reset_file(destination, system_id)
     drive_factor = _positive("drive_duration_factor", drive_duration_factor)
     rabi_scale = _positive("ef_reset_rabi_scale", ef_reset_rabi_scale)
@@ -708,8 +688,10 @@ def calibrate_f0g1_reset(
                 wait_duration_ns=run.wait,
                 calibrated_at=datetime.now(timezone.utc).isoformat(),
             )
-            _save_reset_calibration(destination, system_id, target, parameters)
-            data.update(path=destination, reset_parameters=parameters.model_dump())
+            saved_parameters = _save_reset_calibration(
+                destination, system_id, target, parameters
+            )
+            data.update(path=destination, reset_parameters=saved_parameters)
         data["ef_sweeps"] = run.sweeps
         figures.update(_sweep_figures(run.sweeps, _SWEEP_GROUPS))
 

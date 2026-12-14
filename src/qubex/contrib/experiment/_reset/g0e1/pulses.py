@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import math
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, field_validator
 from qxpulse import PulseSchedule, Waveform
 
 from qubex.backend.quel1 import Quel1BackendController
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentSpec
-from qubex.contrib.experiment._reset.support import (
+from qubex.contrib.experiment._reset.quel3 import (
+    _prepare_reset_targets,
+    _validate_instrument,
+)
+from qubex.contrib.experiment._reset.waveforms import (
     _build_drive_block,
     _grid_duration,
-    _prepare_reset_targets,
     _ResetTone,
-    _validate_instrument,
 )
 from qubex.experiment import Experiment
 from qubex.experiment.experiment_exceptions import CalibrationMissingError
@@ -25,33 +26,9 @@ from qubex.system.quel1.quel1_system_constants import AWG_MAX_HZ
 
 from .configuration import (
     _MAX_IF_OFFSET_HZ,
-    _frequency_hz,
-    _read_reset_document,
-    _reset_calibration_path,
     _validate_port_readback,
 )
-
-
-class _ResetParameters(BaseModel):
-    """Saved drive and timing for one g0e1 reset."""
-
-    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
-
-    g0e1_frequency_ghz: PositiveFloat
-    g0e1_amplitude: float = Field(gt=0, le=1)
-    drive_duration_ns: PositiveFloat
-    ramp_duration_ns: PositiveFloat
-    wait_duration_ns: float = Field(ge=0)
-    calibrated_at: str
-
-    @field_validator("calibrated_at")
-    @classmethod
-    def _validate_calibrated_at(cls, value: str) -> str:
-        """Require a calibration timestamp with an explicit timezone."""
-        timestamp = value[:-1] + "+00:00" if value.endswith("Z") else value
-        if datetime.fromisoformat(timestamp).utcoffset() is None:
-            raise ValueError("calibrated_at must include a timezone.")
-        return value
+from .parameters import _frequency_hz, _load_reset_parameters, _ResetParameters
 
 
 def prepare_g0e1_reset(
@@ -74,21 +51,30 @@ def prepare_g0e1_reset(
     Returns
     -------
     PulseSchedule
-        Aligned reset block with explicit g0e1 and GE carriers. Pass it to
+        Aligned reset block at the calibrated g0e1 and GE frequencies. Pass it to
         `exp.register_reset_schedule(target, schedule)` for automatic shot insertion.
 
     Notes
     -----
-    QuEL-1 verifies the dedicated channel and oscillator settings. QuEL-3
-    registers the reset alias on the qubit's control port when needed.
+    QuEL-1 keeps the configured g0e1 carrier and applies the calibrated offset
+    in the waveform after verifying the dedicated channel and oscillator settings.
+    QuEL-3 registers the reset alias on the qubit's control port when needed.
     """
     backend, ge, reset_label = _configured_reset_target(exp, target)
-    parameters = _load_reset_parameters(exp, target, path)
+    parameters = _load_reset_parameters(exp.config_loader.system_id, target, path)
     pi = _ge_pi_pulse(exp, ge.label)
     measurement = exp.measurement
+    tone = _calibrated_reset_tone(
+        exp,
+        backend,
+        reset_label,
+        parameters.g0e1_frequency_ghz,
+        parameters.g0e1_amplitude,
+        measurement.sampling_period,
+    )
     schedule = _build_reset_schedule(
         ge.label,
-        reset_label,
+        tone,
         parameters,
         pi,
         measurement.sampling_period,
@@ -124,25 +110,6 @@ def _configured_reset_target(
     return backend, ge, reset_label
 
 
-def _load_reset_parameters(
-    exp: Experiment, target: str, path: Path | str | None
-) -> _ResetParameters:
-    """Read and validate the saved reset settings for one qubit."""
-    system_id = exp.config_loader.system_id
-    source = _reset_calibration_path(system_id, path)
-    data = _read_reset_document(source, system_id)["data"]
-    if target not in data:
-        raise ValueError(f"No g0e1 reset settings for {target!r} in {source}.")
-    try:
-        parameters = _ResetParameters.model_validate(data[target])
-        _frequency_hz(parameters.g0e1_frequency_ghz, "g0e1 frequency")
-    except ValueError as exc:
-        raise ValueError(
-            f"Invalid g0e1 reset settings for {target!r} in {source}: {exc}"
-        ) from exc
-    return parameters
-
-
 def _ge_pi_pulse(exp: Experiment, label: str) -> Waveform:
     """Use a calibrated DRAG or flat-top GE pi pulse."""
     try:
@@ -164,17 +131,43 @@ def _validate_gef_carriers(exp: Experiment, target: str) -> str:
     return ef_label
 
 
+def _calibrated_reset_tone(
+    exp: Experiment,
+    backend: Quel1BackendController | Quel3BackendController,
+    reset_label: str,
+    frequency_ghz: float,
+    amplitude: float,
+    period: float,
+) -> _ResetTone:
+    """Use the configured QuEL-1 carrier and place the RF offset in the waveform."""
+    if not isinstance(backend, Quel1BackendController):
+        return _ResetTone(reset_label, frequency_ghz, amplitude)
+
+    reset = exp.experiment_system.gen_targets.get(reset_label)
+    if reset is None:
+        raise ValueError(
+            f"No dedicated g0e1 channel for {reset_label!r}. Run configure_g0e1_reset first."
+        )
+    _validate_quel1_carrier(reset, frequency_ghz)
+    offset = frequency_ghz - reset.frequency
+    if abs(offset) >= 0.5 / period:
+        raise ValueError(
+            f"{reset_label!r} offset exceeds the sampled baseband. "
+            "Run configure_g0e1_reset with a center closer to the calibrated frequency."
+        )
+    return _ResetTone(reset_label, reset.frequency, amplitude, detuning_ghz=offset)
+
+
 def _prepare_reset_target(
     exp: Experiment,
     backend: Quel1BackendController | Quel3BackendController,
     ge: Target,
     reset_label: str,
     frequency: float,
-) -> InstrumentSpec | None:
-    """Verify the dedicated QuEL-1 channel or deploy the missing QuEL-3 alias."""
+) -> Target | InstrumentSpec:
+    """Return the verified QuEL-1 target or the deployed QuEL-3 instrument."""
     if isinstance(backend, Quel1BackendController):
-        _verify_quel1_targets(exp, backend, ge, reset_label, frequency)
-        return None
+        return _verify_quel1_targets(exp, backend, ge, reset_label)
 
     port = ge.channel.port
     if not isinstance(port.number, int):
@@ -200,7 +193,7 @@ def _prepare_reset_target(
 
 def _build_reset_schedule(
     ge_label: str,
-    reset_label: str,
+    tone: _ResetTone,
     parameters: _ResetParameters,
     pi: Waveform,
     period: float,
@@ -228,11 +221,7 @@ def _build_reset_schedule(
         )
 
     with _build_drive_block(
-        (
-            _ResetTone(
-                reset_label, parameters.g0e1_frequency_ghz, parameters.g0e1_amplitude
-            ),
-        ),
+        (tone,),
         drive=drive,
         ramp=ramp,
         wait=wait,
@@ -252,9 +241,8 @@ def _verify_quel1_targets(
     backend: Quel1BackendController,
     ge: Target,
     reset_label: str,
-    frequency_ghz: float,
-) -> None:
-    """Check that both carriers can use the previously configured control port."""
+) -> Target:
+    """Verify the control port and return its configured reset target."""
     port = ge.channel.port
     reset = exp.experiment_system.gen_targets.get(reset_label)
     if (
@@ -277,22 +265,33 @@ def _verify_quel1_targets(
             f"Missing driver bindings on {ge.qubit!r}. Run configure_g0e1_reset again."
         ) from exc
     for target in (ge, reset):
+        entries = resources[target.label]
         routes = [
             (
                 resource["port"].box_name,
                 resource["port"].port,
                 resource["channel_number"],
             )
-            for resource in resources[target.label]
+            for resource in entries
         ]
         if routes != [(port.box_id, port.number, target.channel.number)]:
             raise ValueError(
                 f"Unexpected driver binding for {target.label!r}. "
                 "Run configure_g0e1_reset again."
             )
+        if not math.isclose(
+            entries[0]["target"]["frequency"],
+            target.frequency,
+            rel_tol=0,
+            abs_tol=1e-12,
+        ):
+            raise ValueError(
+                f"Driver carrier for {target.label!r} differs from the configured frequency. "
+                "Run configure_g0e1_reset again."
+            )
     _validate_port_readback(ge.qubit, port, backend.dump_port(port.box_id, port.number))
     _validate_quel1_carrier(ge, ge.frequency)
-    _validate_quel1_carrier(reset, frequency_ghz)
+    return reset
 
 
 def _validate_quel1_carrier(target: Target, frequency_ghz: float) -> None:

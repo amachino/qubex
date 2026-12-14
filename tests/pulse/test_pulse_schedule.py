@@ -31,6 +31,17 @@ def test_init():
     assert ps.duration == 0.0
 
 
+def test_from_waveforms_rejects_different_sampling_periods():
+    """Equal sample counts cannot align waveforms on different grids."""
+    with pytest.raises(ValueError, match="sampling period"):
+        PulseSchedule.from_waveforms(
+            {
+                "Q00": Arbitrary([0.1], sampling_period=0.4),
+                "Q01": Arbitrary([0.2], sampling_period=2.0),
+            }
+        )
+
+
 def test_add():
     """PulseSchedule should add a pulse to the sequence."""
     with PulseSchedule() as ps:

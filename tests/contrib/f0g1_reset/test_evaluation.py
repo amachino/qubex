@@ -132,7 +132,9 @@ def session(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("label", ["Q064", "Q064-ef", "Q064-read"])
+@pytest.mark.parametrize(
+    "label", ["Q064", "Q064-ef", "Q064-read", "Q064-f0g1", "Q064-ef-reset"]
+)
 def test_evaluation_rejects_temporary_carrier_overrides(session, saved_reset, label):
     """Temporary carriers stop evaluation before alias setup or acquisition."""
     session.exp.ctx.frequency_overrides = {label: 4.2}
@@ -193,9 +195,17 @@ def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(
     assert [
         axis.type
         for axis in (figure.layout.xaxis, figure.layout.xaxis2, figure.layout.xaxis3)
-    ] == ["log"] * 3
-    assert tuple(traces[0]["x"]) == (32, 64, 128, 130)
+    ] == ["linear"] * 3
+    assert figure.layout.width == 600
+    assert tuple(traces[0]["x"]) == (0, 32, 64, 128, 130)
+    assert traces[0]["y"][0] == pytest.approx(result.data["populations"][0, 0, 0])
     assert traces[0]["error_y"]["array"][-1] == pytest.approx(0.03)
+    [heatmap] = result.get_figure("final_populations").to_dict()["data"]
+    assert tuple(heatmap["x"]) == tuple(heatmap["y"]) == ("g", "e", "f")
+    np.testing.assert_allclose(
+        heatmap["z"], np.asarray(result.data["final_populations"]).T
+    )
+    assert list(heatmap["text"][0]) == ["80.00%<br>± 3.00%"] * 3
 
 
 def test_evaluation_can_measure_a_matched_off_reference(session, saved_reset):

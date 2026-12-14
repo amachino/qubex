@@ -126,6 +126,7 @@ def test_calibration_saves_frequency_and_ten_decay_times(
             assert schedules[0].get_pulse_ranges(["Q00-g0e1"])["Q00-g0e1"] == []
             durations = np.array([schedule.duration - 256 for schedule in schedules])
             pe = 0.1 + 0.72 * (1 - np.exp(-durations / tau))
+            pe[0] = 0.02
         return _gef_result(sequences, pe, acquired)
 
     monkeypatch.setattr(acquisition, "measure_gef_populations", measure)
@@ -143,6 +144,13 @@ def test_calibration_saves_frequency_and_ten_decay_times(
     assert [len(batch) for batch in batches] == [11, 21, decay_points]
     assert result.data["success"] is True
     assert result.data["tau_ge_ns"] == pytest.approx(tau)
+    decay = result.data["sweeps"]["g0e1_decay"]
+    figure = result.get_figure("g0e1_decay")
+    traces = figure.to_dict()["data"]
+    assert figure.layout.width == 600
+    assert traces[1]["x"][0] == 0
+    assert traces[1]["y"][0] == pytest.approx(0.02)
+    assert traces[-1]["x"][0] == decay.x[1]
     assert result.data["reset_parameters"]["g0e1_frequency_ghz"] == pytest.approx(
         frequency, abs=1e-4
     )
@@ -156,6 +164,46 @@ def test_calibration_saves_frequency_and_ten_decay_times(
     assert entries["Q01"] == original["data"]["Q01"]
     assert saved["metadata"] == original["metadata"]
     assert prepare_g0e1_reset(exp, "Q00", path=path).is_valid()
+
+
+def test_calibration_rejects_too_few_driven_durations_before_acquisition(
+    calibration_session, monkeypatch, tmp_path
+):
+    """Reject a decay grid that counts the drive-off reference as a fitted point."""
+    monkeypatch.setattr(
+        acquisition,
+        "measure_gef_populations",
+        lambda *args, **kwargs: pytest.fail("Invalid decay grid reached acquisition."),
+    )
+    with pytest.raises(ValueError, match="four positive factors"):
+        calibrate_g0e1_reset(
+            calibration_session,
+            "Q00",
+            path=tmp_path / "g0e1_reset.yaml",
+            g0e1_decay_duration_factors=[0, 0.5, 1, 2],
+            plot=False,
+        )
+
+    calibration_session.register_custom_target.assert_not_called()
+
+
+def test_decay_fit_uses_the_first_driven_point_as_its_time_origin():
+    """Resolve the time constant when extrapolation to zero would exceed the fit bounds."""
+    durations = np.array([0.0, 32.0, 52.0, 72.0, 132.0, 232.0])
+    population = 0.9 - 0.75 * np.exp(-(durations - durations[1]) / 50)
+    population[0] = 0.02
+    sweep = acquisition._Sweep(  # noqa: SLF001
+        durations,
+        np.column_stack((0.98 - population, population, np.full(6, 0.02))),
+        np.full((6, 3), 0.002),
+        "Drive duration (ns)",
+    )
+
+    tau = acquisition._decay_time(sweep, 1, "g0e1_decay")  # noqa: SLF001
+
+    assert tau == pytest.approx(50)
+    assert sweep.fit is not None
+    np.testing.assert_allclose(sweep.fit[0][[0, -1]], durations[[1, -1]])
 
 
 def test_unresolved_peak_leaves_saved_settings_intact(

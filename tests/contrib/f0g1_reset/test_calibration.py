@@ -145,6 +145,8 @@ def session(monkeypatch):
             else:
                 peak = np.exp(-0.5 * ((f - 1.6633) / 0.015) ** 2)
                 pg = 0.02 + 0.90 * (1 - np.exp(-t / 480)) * peak
+                if t == 0 and progress_label == "f0g1 decay":
+                    pg = 0.12
                 pe = 0.02
             fits[name] = {
                 target: SimpleNamespace(
@@ -163,8 +165,15 @@ def session(monkeypatch):
     return SimpleNamespace(exp=exp, state=state, instruments=instruments, tone=tone)
 
 
-@pytest.mark.parametrize("label", ["Q064", "Q064-ef", "RQ064"])
-@pytest.mark.parametrize("full_reset", [False, True])
+@pytest.mark.parametrize(
+    ("label", "full_reset"),
+    [
+        (label, full)
+        for label in ("Q064", "Q064-ef", "RQ064", "Q064-f0g1")
+        for full in (False, True)
+    ]
+    + [("Q064-ef-reset", True)],
+)
 def test_calibration_rejects_temporary_carrier_overrides(
     session, tmp_path, label, full_reset
 ):
@@ -196,6 +205,11 @@ def test_full_calibration_saves_a_reusable_reset(session, monkeypatch, tmp_path)
     assert all(options["n_shots"] == 2048 for _, _, options in batches)
     assert batches[0][2]["calibration_n_shots"] == 8192
     assert result.get_figure("ef_frequency").data
+    assert result.get_figure("ef_frequency").layout.width == 600
+    traces = result.get_figure("f0g1_decay").to_dict()["data"]
+    assert traces[0]["x"][0] == 0
+    assert traces[0]["y"][0] == pytest.approx(0.12)
+    assert traces[-1]["x"][0] == traces[0]["x"][1]
     path = Path(".calibration/144Qv3-quel3/f0g1_reset.yaml")
     saved = yaml.safe_load(path.read_text())["data"]["Q064"]
     assert saved["f0g1_frequency_ghz"] == pytest.approx(1.6633, abs=0.00015)
@@ -291,6 +305,38 @@ def test_ef_fine_sweep_outside_band_can_resume(session, tmp_path):
     assert result.get_figure("ef_frequency").data
     assert all(label != "ef fine" for label, _, _ in session.state.batches)
     assert not path.exists()
+
+
+def test_calibration_rejects_too_few_driven_durations_before_acquisition(session):
+    """The drive-off reference cannot count toward the four fitted samples."""
+    with pytest.raises(ValueError, match="four positive factors"):
+        calibrate_f0g1_drive(
+            session.exp,
+            "Q064",
+            f0g1_decay_duration_factors=[0, 0.5, 1, 2],
+            plot=False,
+        )
+
+    assert not session.instruments
+    assert not session.state.batches
+
+
+def test_decay_requires_four_distinct_positive_durations(session):
+    """The decay stage requires four driven points after sample-grid alignment."""
+    result = calibrate_f0g1_drive(
+        session.exp,
+        "Q064",
+        f0g1_decay_duration_factors=[0, 0.0001, 0.0002, 1, 4],
+        plot=False,
+    )
+
+    assert result.failed_stage == "f0g1_decay"
+    assert result.message is not None
+    assert "positive durations" in result.message
+    assert [label for label, _, _ in session.state.batches] == [
+        "f0g1 coarse",
+        "f0g1 fine",
+    ]
 
 
 def test_fine_duration_rounding_respects_user_bounds(session):

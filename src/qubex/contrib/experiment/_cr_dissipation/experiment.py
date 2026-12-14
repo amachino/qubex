@@ -26,9 +26,11 @@ from scipy.interpolate import PchipInterpolator
 
 from qubex import visualization as viz
 from qubex.analysis import fitting
-from qubex.contrib.experiment._single_shot_batch import measure_single_shot_batch
-from qubex.contrib.experiment.gef_population_estimation import (
+from qubex.contrib.experiment._single_shot_batch import (
     _resolve_shot_interval,
+    measure_single_shot_batch,
+)
+from qubex.contrib.experiment.gef_population_estimation import (
     bootstrap_gef_populations,
     measure_gef_populations,
 )

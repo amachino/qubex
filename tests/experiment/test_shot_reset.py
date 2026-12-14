@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 import tunits.units as units
-from qxpulse import Arbitrary, Blank, PulseSchedule, Waveform
+from qxpulse import Arbitrary, Blank, PulseChannel, PulseSchedule, Waveform
 
 from qubex.analysis import FitResult, FitStatus, fitting
 from qubex.backend.quel1 import Quel1BackendController
@@ -25,7 +25,6 @@ from qubex.measurement.measurement_constraint_profile import (
 )
 from qubex.measurement.measurement_result_converter import MeasurementResultConverter
 from qubex.measurement.measurement_schedule_builder import MeasurementScheduleBuilder
-from qubex.measurement.models.capture_schedule import Capture, CaptureSchedule
 from qubex.measurement.services.measurement_execution_service import (
     MeasurementExecutionService,
 )
@@ -76,8 +75,10 @@ def experiment(monkeypatch):
         pulse_factory=cast(
             Any,
             SimpleNamespace(
-                readout_pulse=lambda **_: Arbitrary([0.1]),
-                pump_pulse=lambda *, duration, **_: Blank(duration),
+                readout_pulse=lambda **_: Arbitrary([0.1], sampling_period=2.0),
+                pump_pulse=lambda *, duration, **_: Blank(
+                    duration, sampling_period=2.0
+                ),
             ),
         ),
         targets=cast(Any, targets),
@@ -402,6 +403,52 @@ def test_sequential_sweep_preserves_preparation_and_checks_scoped_carrier(
     assert shot.pulse_schedule.get_frequency("Q00") == 4.2
 
 
+@pytest.mark.parametrize("field", ["frame", "target"])
+def test_state_preparation_preserves_reset_metadata_conflicts(
+    experiment, sync_sweep, field
+):
+    """Initial state preparation preserves body metadata used to validate reset."""
+    body_channel = PulseChannel("Q00")
+    reset_channel = PulseChannel("Q00")
+    setattr(body_channel, field, "body")
+    setattr(reset_channel, field, "reset")
+    body = PulseSchedule([body_channel])
+    body.add("Q00", Arbitrary([0.3]))
+    reset = PulseSchedule([reset_channel])
+    reset.add("Q00", Arbitrary([0.2]))
+    experiment.register_reset_schedule("Q00", reset)
+
+    with (
+        experiment.use_reset("required"),
+        pytest.raises(ValueError, match=rf"Q00.*conflicting {field}"),
+    ):
+        experiment.measure(body, initial_states={"Q00": "e"})
+    assert not sync_sweep.shots
+
+
+@pytest.mark.parametrize("execution", ["sequential", "batch"])
+def test_waveform_sweep_preserves_explicit_sampling_period_with_reset(
+    experiment, reset_schedule, sync_sweep, monkeypatch, execution
+):
+    """Both sweep modes preserve the waveform grid when applying a reset."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 0.4)
+
+    with experiment.use_reset("required"):
+        experiment.sweep_parameter(
+            lambda value: {"Q00": Arbitrary([value], sampling_period=2.0)},
+            sweep_range=[0.3],
+            sweep_execution=execution,
+            plot=False,
+        )
+
+    [shot] = sync_sweep.shots
+    assert shot.pulse_schedule.get_sampled_sequence("Q00") == pytest.approx(
+        [0, 0, 0.3, 0]
+    )
+    assert shot.capture_schedule.channels["RQ00"][0].start_time == 6.0
+
+
 def test_sequential_reset_keeps_unrelated_frequency_settings(
     experiment, reset_schedule, sync_sweep
 ):
@@ -538,33 +585,25 @@ def test_final_capture_only_preserves_readout_and_reset(
         assert captures[-1].start_time == ranges["RQ00"][-1].start * 2.0
 
 
-def test_final_capture_only_selects_per_channel_for_shared_windows(experiment):
-    """A shared capture stays selected only for channels where it is last."""
+def test_building_a_schedule_can_apply_the_current_reset_policy(
+    experiment, reset_schedule
+):
+    """Building applies scoped reset only when requested explicitly."""
     service = experiment.measurement_service
-    service.ctx.backend_controller = object.__new__(Quel3BackendController)
-    measurement = MeasurementSchedule(
-        pulse_schedule=_body(),
-        capture_schedule=CaptureSchedule(
-            captures=[
-                Capture(channels=["RQ00", "RQ01"], start_time=2, duration=2),
-                Capture(channels=["RQ00"], start_time=6, duration=2),
-            ]
-        ),
-    )
+    experiment.register_reset_schedule("Q00", reset_schedule)
 
-    [(selected, _)] = asyncio.run(
-        service.run_sweep_measurement(
-            lambda _: measurement,
-            sweep_values=[0],
-            final_capture_only=True,
+    with experiment.use_reset("required"):
+        unprefixed = experiment.build_measurement_schedule(
+            _body(), final_measurement=True
         )
-    )
+        prefixed = service.build_measurement_schedule(
+            _body(), final_measurement=True, reset=None
+        )
 
-    assert {
-        label: [window.start_time for window in windows]
-        for label, windows in selected.capture_schedule.channels.items()
-    } == {"RQ00": [6], "RQ01": [2]}
-    assert len(measurement.capture_schedule.channels["RQ00"]) == 2
+    assert "Q00-ef" not in unprefixed.pulse_schedule.labels
+    assert prefixed.pulse_schedule.get_pulse_ranges(["Q00-ef"]) == {
+        "Q00-ef": [range(1)]
+    }
 
 
 @pytest.mark.parametrize("synchronous", [False, True])
@@ -900,7 +939,9 @@ def test_pair_reset_carrier_conflict_reports_both_frequencies(experiment, policy
         )
 
 
-def test_reset_accepts_its_carrier_in_mhz(experiment, reset_schedule):
+def test_reset_preserves_its_calibrated_carrier_after_unit_conversion(
+    experiment, reset_schedule
+):
     """Unit conversion roundoff does not create a carrier conflict."""
     experiment.register_reset_schedule("Q00", reset_schedule)
     run, _ = asyncio.run(
@@ -908,7 +949,31 @@ def test_reset_accepts_its_carrier_in_mhz(experiment, reset_schedule):
             _body(), reset="required", frequencies={"Q00-ef": 4100 * units.MHz}
         )
     )
-    assert run.pulse_schedule.get_frequency("Q00-ef") == pytest.approx(4.1, abs=1e-12)
+    assert run.pulse_schedule.get_frequency("Q00-ef") == 4.1
+
+
+@pytest.mark.parametrize(
+    ("waveforms", "message"),
+    [
+        ([[0.0, 0.0]], "must contain a drive pulse"),
+        ([[0.2], [float("nan")]], r"Q00-ef.*finite I/Q samples"),
+    ],
+    ids=["silent", "nonfinite"],
+)
+def test_register_rejects_invalid_drive_without_replacing_the_registered_pulse(
+    experiment, reset_schedule, waveforms, message
+):
+    """An invalid drive preserves the existing reset registration."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    invalid = PulseSchedule()
+    for samples in waveforms:
+        invalid.add("Q00-ef", Arbitrary(samples))
+
+    with pytest.raises(ValueError, match=message):
+        experiment.register_reset_schedule("Q00", invalid)
+
+    shot, _ = asyncio.run(experiment.run_measurement(_body(), reset="required"))
+    assert shot.pulse_schedule.get_sampled_sequence("Q00-ef")[0] == pytest.approx(0.2)
 
 
 def test_reset_rejects_sharing_a_channel_with_an_automatic_pump(experiment):
@@ -940,6 +1005,47 @@ def test_reset_shifts_explicit_capture_without_adding_readout(
     [capture] = run.capture_schedule.captures
     assert capture.channels == ["RQ00"]
     assert capture.start_time == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("amplify", [False, True])
+def test_reset_readout_retains_channel_grid_and_metadata(
+    experiment, reset_schedule, monkeypatch, amplify
+):
+    """Assembling readout and pump pulses preserves the composed reset schedule."""
+    body = PulseSchedule([PulseChannel("Q00", target="Q00", frame="control")])
+    body.add("Q00", Arbitrary([0.3]))
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 0.4)
+
+    run, _ = asyncio.run(
+        experiment.run_measurement(
+            body, reset="required", readout_amplification=amplify
+        )
+    )
+
+    schedule = run.pulse_schedule
+    assert schedule.is_valid()
+    assert schedule.get_frame("Q00") == "control"
+    assert schedule.get_target("Q00") == "Q00"
+    assert schedule.duration == pytest.approx(8.0, abs=1e-12)
+    assert schedule.get_sampled_sequence("Q00") == pytest.approx([0, 0, 0.3, 0])
+    assert all(seq.sampling_period == 2.0 for seq in schedule.get_sequences().values())
+    [capture] = run.capture_schedule.captures
+    assert capture.start_time == pytest.approx(6.0, abs=1e-12)
+
+
+def test_register_rejects_nonfinite_carrier_on_an_idle_channel(
+    experiment, reset_schedule
+):
+    """An invalid explicit carrier cannot replace a valid registered pulse."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    reset_schedule.set_frequency("Q00", float("nan"))
+
+    with pytest.raises(ValueError, match=r"Q00.*finite"):
+        experiment.register_reset_schedule("Q00", reset_schedule)
+
+    run, _ = asyncio.run(experiment.run_measurement(_body(), reset="required"))
+    assert run.pulse_schedule.get_frequency("Q00") is None
 
 
 def test_register_rejects_readout_in_reset_block(experiment):

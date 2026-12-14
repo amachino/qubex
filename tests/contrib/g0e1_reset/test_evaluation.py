@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
+import plotly.graph_objects as go
 import pytest
 from qxpulse import Rect, Waveform
 
@@ -40,12 +41,14 @@ def evaluation_session(quel3_session, monkeypatch):
     return exp
 
 
+@pytest.mark.parametrize("plot", [False, True])
 def test_evaluation_measures_two_preparations_and_f_population(
-    evaluation_session, save_reset_settings, monkeypatch
+    evaluation_session, save_reset_settings, monkeypatch, capsys, plot
 ):
     """Measure g/e preparations with GEF analyzers and a duration-matched idle control."""
     exp = evaluation_session
     batches = []
+    shown = []
     rng = np.random.default_rng(31)
     iq = {
         state: center + 0.1 * (rng.normal(size=32) + 1j * rng.normal(size=32))
@@ -62,6 +65,7 @@ def test_evaluation_measures_two_preparations_and_f_population(
         ]
 
     monkeypatch.setattr(gef, "measure_single_shot_batch", measure)
+    monkeypatch.setattr(go.Figure, "show", lambda figure: shown.append(figure))
     result = evaluate_g0e1_reset(
         exp,
         "Q00",
@@ -71,8 +75,10 @@ def test_evaluation_measures_two_preparations_and_f_population(
         final_n_bootstrap=4,
         measure_reference=True,
         enable_tqdm=False,
-        plot=False,
+        plot=plot,
     )
+
+    assert capsys.readouterr().out == ""
 
     assert exp.policy == "required"
     exp.register_custom_target.assert_called_once()
@@ -118,8 +124,18 @@ def test_evaluation_measures_two_preparations_and_f_population(
         == {"g", "e"}
     )
     figure = result.get_figure()
-    assert len(figure.to_dict()["data"]) == 6
-    assert [figure.layout.xaxis.type, figure.layout.xaxis2.type] == ["log", "log"]
+    traces = figure.to_dict()["data"]
+    assert len(traces) == 6
+    assert [figure.layout.xaxis.type, figure.layout.xaxis2.type] == ["linear", "linear"]
+    assert figure.layout.width == 600
+    assert tuple(traces[0]["x"]) == (0, 8, 16, 20)
+    matrix = result.get_figure("final_populations")
+    [heatmap] = matrix.to_dict()["data"]
+    assert heatmap["type"] == "heatmap"
+    assert tuple(heatmap["x"]) == ("g", "e")
+    assert tuple(heatmap["y"]) == ("g", "e", "f")
+    np.testing.assert_allclose(heatmap["z"], np.asarray(data["final_populations"]).T)
+    assert shown == ([figure, matrix] if plot else [])
 
 
 @pytest.mark.parametrize("label", ["Q00", "Q00-ef", "RQ00", "Q00-g0e1"])

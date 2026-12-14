@@ -1,44 +1,39 @@
-"""Shared acquisition, validation, and storage for reset calibrations."""
+"""Shared sweep acquisition, fitting, and plotting for reset calibrations."""
 
 from __future__ import annotations
 
 import math
-import os
-import stat
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-from threading import Lock
 from typing import cast
 
 import numpy as np
 import plotly.graph_objects as go
-import yaml
 from numpy.typing import ArrayLike, NDArray
 from plotly.subplots import make_subplots
 from qxpulse import PulseSchedule
 from qxpulse.waveform import floor_to_sampling_period
+from qxvisualizer import DEFAULT_WIDTH
 from scipy.optimize import curve_fit
 
 from qubex.analysis.fitting import COLORS, func_exp_decay
+from qubex.contrib.experiment._single_shot_batch import _resolve_shot_interval
 from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
     GefPopulationCalibration,
     GefPopulationFit,
     _resolve_shot_count,
-    _resolve_shot_interval,
     _validate_calibration,
     measure_gef_populations,
 )
 from qubex.experiment import Experiment
 
-from .support import _grid_duration
+from .waveforms import _grid_duration
 
 _DEFAULT_N_SHOTS = 2048
-_RESET_FILE_LOCK = Lock()
+_DEFAULT_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
+_MIN_DRIVEN_POINTS = 4
 
 
 class _UnresolvedCalibration(ValueError):
@@ -78,6 +73,16 @@ def _grid(name: str, values: ArrayLike, minimum_size: int = 3) -> NDArray[np.flo
     if not np.all(np.isfinite(grid)) or np.any(np.diff(grid) <= 0):
         raise ValueError(f"{name} must be finite and strictly increasing.")
     return grid
+
+
+def _decay_factors(name: str, values: ArrayLike) -> NDArray[np.float64]:
+    """Validate the driven points before starting the frequency sweeps."""
+    factors = _grid(name, values, _MIN_DRIVEN_POINTS)
+    if factors[0] < 0 or np.count_nonzero(factors > 0) < _MIN_DRIVEN_POINTS:
+        raise ValueError(
+            f"{name} must be nonnegative and include four positive factors."
+        )
+    return factors
 
 
 def _ceil_duration(duration: float, period: float) -> float:
@@ -154,6 +159,19 @@ class _CalibrationAcquisition:
             )
         return lower, upper
 
+    def decay_durations(
+        self, duration: float, factors: NDArray[np.float64], stage: str
+    ) -> NDArray[np.float64]:
+        """Keep the drive-off reference and require four distinct driven points."""
+        durations = np.unique(
+            [self.duration(duration * factor) if factor else 0.0 for factor in factors]
+        )
+        if np.count_nonzero(durations > 0) < _MIN_DRIVEN_POINTS:
+            raise _UnresolvedCalibration(
+                f"{stage}: at least four distinct positive durations are required on the sample grid."
+            )
+        return durations
+
     def acquire(
         self,
         stage: str,
@@ -226,18 +244,21 @@ def _quadratic_center(sweep: _Sweep, index: int, column: int, stage: str) -> flo
 
 
 def _decay_time(sweep: _Sweep, column: int, stage: str) -> float:
-    """Fit the time constant of an increasing population with a free asymptote."""
-    x = sweep.x
-    population = sweep.populations[:, column]
-    error = sweep.standard_error[:, column]
+    """Fit the time constant of the population measured with the drive on."""
+    driven = sweep.x > 0
+    x = sweep.x[driven]
+    # Apply the amplitude bound at the first measured drive duration.
+    elapsed = x - x[0]
+    population = sweep.populations[driven, column]
+    error = sweep.standard_error[driven, column]
     if population[-1] - population[0] <= max(2 * np.hypot(error[0], error[-1]), 1e-8):
         raise _UnresolvedCalibration(f"{stage}: increase in population is unresolved.")
     try:
         parameters, covariance = curve_fit(
             func_exp_decay,
-            x,
+            elapsed,
             1 - population,
-            p0=(population[-1] - population[0], x[-1] / 3, 1 - population[-1]),
+            p0=(population[-1] - population[0], elapsed[-1] / 3, 1 - population[-1]),
             bounds=((0, np.finfo(float).eps, 0), (1, np.inf, 1)),
         )
     except (RuntimeError, ValueError) as exc:
@@ -246,10 +267,10 @@ def _decay_time(sweep: _Sweep, column: int, stage: str) -> float:
         ) from exc
     tau = parameters[1]
     tau_variance = covariance[1, 1]
-    if not 0 < tau <= x[-1] or not 0 <= tau_variance < tau**2:
+    if not 0 < tau <= elapsed[-1] or not 0 <= tau_variance < tau**2:
         raise _UnresolvedCalibration(f"{stage}: fitted time constant is unresolved.")
     fine = np.linspace(x[0], x[-1], 201)
-    excitation = np.asarray(func_exp_decay(fine, *parameters), dtype=np.float64)
+    excitation = np.asarray(func_exp_decay(fine - x[0], *parameters), dtype=np.float64)
     sweep.fit = (fine, 1.0 - excitation)
     return float(tau)
 
@@ -291,39 +312,8 @@ def _sweep_figures(
                 )
             figure.update_xaxes(title_text=sweep.axis, row=row, col=1)
             figure.update_yaxes(title_text="Population", row=row, col=1)
-        figure.update_layout(template="plotly_white", height=330 * len(measured))
+        figure.update_layout(
+            template="plotly_white", width=DEFAULT_WIDTH, height=330 * len(measured)
+        )
         figures[group] = figure
     return figures
-
-
-def _update_reset_file(
-    destination: Path, update: Callable[[], dict[str, object]]
-) -> None:
-    """Build a YAML document under a lock and publish it with atomic replacement."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with _RESET_FILE_LOCK, ExitStack() as scope:
-        if os.name == "posix":
-            import fcntl
-
-            # Serialize read/merge/replace across processes without a lock file.
-            directory = os.open(destination.parent, os.O_RDONLY)
-            scope.callback(os.close, directory)
-            fcntl.flock(directory, fcntl.LOCK_EX)
-        document = update()
-        try:
-            mode = stat.S_IMODE(destination.stat().st_mode)
-        except FileNotFoundError:
-            mode = None
-        temporary = None
-        try:
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=destination.parent, delete=False
-            ) as stream:
-                temporary = Path(stream.name)
-                yaml.safe_dump(document, stream, sort_keys=False)
-            if mode is not None:
-                temporary.chmod(mode)
-            os.replace(temporary, destination)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -228,6 +229,37 @@ def test_restore_releases_the_reset_channel(experiment, monkeypatch):
     assert [entry["channel_number"] for entry in driver_map["Q00-ef"]] == [1]
 
 
+@pytest.mark.parametrize("restore", [False, True], ids=["configure", "restore"])
+def test_g0e1_configuration_rejects_active_frequency_override(
+    experiment, monkeypatch, restore
+):
+    """A temporary carrier scope must unwind before the driver bindings change."""
+    push = _hardware(experiment, monkeypatch)
+    reset_label = "Q00-g0e1"
+    configure_g0e1_reset(
+        experiment, "Q00", frequencies_ghz={"Q00": 8.96}, confirm=False
+    )
+    system = experiment.experiment_system
+    if restore:
+        change_configuration = partial(restore_g0e1_configuration, experiment)
+    else:
+        change_configuration = partial(
+            configure_g0e1_reset, experiment, "Q00", frequencies_ghz={"Q00": 8.97}
+        )
+
+    with experiment.modified_frequencies({reset_label: 8.98}):
+        with pytest.raises(ValueError, match="modified_frequencies"):
+            change_configuration(confirm=False)
+        assert experiment.targets[reset_label].frequency == pytest.approx(8.98)
+
+    push.assert_called_once()
+    assert experiment.experiment_system is system
+    (resource,) = experiment.backend_controller.get_resource_map([reset_label])[
+        reset_label
+    ]
+    assert resource["target"]["frequency"] == pytest.approx(8.96)
+
+
 def test_restore_removes_driver_alias_left_after_standard_configure(
     experiment, monkeypatch
 ):
@@ -246,6 +278,53 @@ def test_restore_removes_driver_alias_left_after_standard_configure(
         entry["channel_number"]
         for entry in backend.get_resource_map(["Q00-Q01"])["Q00-Q01"]
     ] == [2]
+
+
+def test_reapply_g0e1_after_reload(experiment, monkeypatch, save_reset_settings):
+    """After reload, the saved g0e1 pulse can be rebuilt and registered on clean routes."""
+    push = _hardware(experiment, monkeypatch)
+    path = save_reset_settings("Q00", g0e1_frequency_ghz=8.96)
+    monkeypatch.setattr(
+        experiment,
+        "get_pi_pulse",
+        lambda _: Rect(duration=10, amplitude=0.3, sampling_period=2.0),
+    )
+    configure_g0e1_reset(experiment, "Q00", path=path, exclude="RQ03", confirm=False)
+    experiment.register_reset_schedule(
+        "Q00", prepare_g0e1_reset(experiment, "Q00", path=path)
+    )
+
+    # Capture the settings that the boxes still report after the model is rebuilt.
+    backend = experiment.backend_controller
+    session = experiment.measurement.session_service
+    snapshots = {box_id: backend.dump_box(box_id) for box_id in session.box_ids}
+    for box in snapshots.values():
+        for port in box["ports"].values():
+            port["direction"] = "out"
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "dump_box", snapshots.__getitem__)
+        patch.setattr(backend, "connect", Mock())
+        patch.setattr(backend, "link_status", None)
+        patch.setattr(backend, "resync_clocks", Mock())
+        patch.setattr(backend, "update_box_config_cache", Mock())
+        experiment.reload()
+
+    assert "Q00-g0e1" not in experiment.targets
+    assert not experiment.experiment_system.targets_to_exclude
+    assert not experiment.session_service.ctx.reset_schedules
+    push.assert_called_once()
+
+    configure_g0e1_reset(experiment, "Q00", path=path, exclude="RQ03", confirm=False)
+    reset = prepare_g0e1_reset(experiment, "Q00", path=path)
+    experiment.register_reset_schedule("Q00", reset)
+
+    assert experiment.experiment_system.targets_to_exclude == ["RQ03"]
+    driver_map = backend.get_resource_map(["Q00-ef", "Q00-Q01", "Q00-g0e1"])
+    assert {
+        label: [route["channel_number"] for route in routes]
+        for label, routes in driver_map.items()
+    } == {"Q00-ef": [0], "Q00-Q01": [1], "Q00-g0e1": [2]}
+    assert push.call_count == 2
 
 
 def test_restore_mode_change_replaces_cr_bindings_on_other_ports(
@@ -440,7 +519,7 @@ def test_ge_and_ef_can_use_the_full_awg_band(experiment, monkeypatch):
 def test_prepare_quel1_uses_dedicated_layout_and_aligns_reset(
     experiment, monkeypatch, save_reset_settings, qubit, center
 ):
-    """A saved carrier uses the configured channel and preserves word alignment."""
+    """Automatic reset uses the saved RF frequency and preserves word alignment."""
     push = _hardware(experiment, monkeypatch)
     configure_g0e1_reset(
         experiment, qubit, frequencies_ghz={qubit: center}, confirm=False
@@ -456,7 +535,7 @@ def test_prepare_quel1_uses_dedicated_layout_and_aligns_reset(
     reset = prepare_g0e1_reset(experiment, qubit, path=path)
 
     assert reset.duration == 40
-    assert reset.get_frequency(f"{qubit}-g0e1") == frequency
+    assert reset.get_frequency(f"{qubit}-g0e1") == center
     assert reset.get_frequency(qubit) == experiment.targets[qubit].frequency
     assert reset.get_pulse_ranges([qubit])[qubit] == [range(13, 18)]
     experiment.register_reset_schedule(qubit, reset)
@@ -464,9 +543,9 @@ def test_prepare_quel1_uses_dedicated_layout_and_aligns_reset(
     alias = f"{qubit}-g0e1"
     with PulseSchedule() as body:
         body.add(qubit, Rect(duration=8, amplitude=0.2, sampling_period=2))
-    schedule = experiment.measurement.build_measurement_schedule(
+    schedule = experiment.measurement_service.build_measurement_schedule(
         body,
-        shot_prefix=reset,
+        reset="required",
         final_measurement=True,
         readout_amplification=False,
         readout_amplitudes={qubit: 0.2},
@@ -487,9 +566,26 @@ def test_prepare_quel1_uses_dedicated_layout_and_aligns_reset(
         ),
     )
     assert isinstance(request.payload, Quel1ExecutionPayload)
-    assert request.payload.resource_map[alias][0]["target"]["frequency"] == frequency
+    assert request.payload.resource_map[alias][0]["target"]["frequency"] == center
+    assert _generated_rf_frequency(request.payload, alias, experiment) == pytest.approx(
+        frequency, abs=1e-9
+    )
     assert backend.get_resource_map([alias])[alias][0]["target"]["frequency"] == center
     push.assert_called_once()
+
+
+def _generated_rf_frequency(
+    payload: Quel1ExecutionPayload, label: str, exp: Experiment
+) -> float:
+    """Recover the RF frequency from the driver carrier and the I/Q phase slope."""
+    sequence = payload.gen_sampled_sequence[label]
+    wave = sequence.sub_sequences[0]
+    values = wave.real + 1j * wave.imag
+    start = np.flatnonzero(np.abs(values) > 1e-12)[0]
+    rotation = np.angle(values[start + 1] / values[start])
+    sideband_sign = -1 if exp.targets[label].sideband == "L" else 1
+    offset = sideband_sign * rotation / (2 * np.pi * sequence.sampling_period)
+    return float(payload.resource_map[label][0]["target"]["frequency"] + offset)
 
 
 @pytest.mark.parametrize(
@@ -533,7 +629,10 @@ def test_evaluation_builds_quel1_requests_with_shared_ge_ef_channel(
             assert resources[qubit][0]["channel_number"] == 0
             assert resources[f"{qubit}-ef"][0]["channel_number"] == 0
             assert resources[alias][0]["channel_number"] == reset_channel
-            assert resources[alias][0]["target"]["frequency"] == frequency
+            assert resources[alias][0]["target"]["frequency"] == center
+            assert _generated_rf_frequency(payload, alias, experiment) == pytest.approx(
+                frequency, abs=1e-9
+            )
         raw = np.resize(iq[states[index]], payload.repeats) * 2**32
         return Quel1BackendExecutionResult(
             status={}, data={readout: [np.zeros_like(raw), raw]}, config={}
@@ -580,7 +679,6 @@ def test_calibration_uses_configured_quel1_carrier(
         backend_controller=backend, experiment_system=experiment.experiment_system
     )
     alias = f"{qubit}-g0e1"
-    sideband_sign = -1 if experiment.targets[alias].sideband == "L" else 1
     acquired = {qubit: GefPopulationCalibration(qubit, np.zeros((3, 5)), {}, {}, 10)}
     resonance = center - 0.01
     tau = 300.36
@@ -588,47 +686,40 @@ def test_calibration_uses_configured_quel1_carrier(
     def measure(exp, *, sequences, n_shots, progress_label, **_):
         fits = {}
         for name, pulse_schedule in sequences.items():
-            carrier = pulse_schedule.get_frequency(alias)
+            assert pulse_schedule.get_frequency(alias) == center
+            duration = pulse_schedule.duration
+            schedule = exp.build_measurement_schedule(
+                pulse_schedule,
+                final_measurement=True,
+                readout_amplification=False,
+                readout_amplitudes={qubit: 0.2},
+                readout_duration=128,
+            )
+            adapter.validate_schedule(schedule)
+            request = adapter.build_execution_request(
+                schedule=schedule,
+                config=MeasurementConfig(
+                    n_shots=n_shots,
+                    shot_interval=128,
+                    shot_averaging=False,
+                    time_integration=True,
+                    state_classification=False,
+                ),
+            )
+            assert isinstance(request.payload, Quel1ExecutionPayload)
+            entry = request.payload.resource_map[alias][0]
+            assert entry["channel_number"] == channel
+            assert entry["target"]["frequency"] == center
             if progress_label == "g0e1 decay":
-                assert carrier == pytest.approx(resonance, abs=0.0001)
-                duration = pulse_schedule.duration - 256
-                pe = 0.1 + 0.72 * (1 - np.exp(-duration / tau))
+                drive_duration = duration - 256
+                if drive_duration:
+                    assert _generated_rf_frequency(
+                        request.payload, alias, exp
+                    ) == pytest.approx(resonance, abs=1e-4)
+                pe = 0.1 + 0.72 * (1 - np.exp(-drive_duration / tau))
             else:
-                assert carrier == center
-                schedule = exp.build_measurement_schedule(
-                    pulse_schedule,
-                    final_measurement=True,
-                    readout_amplification=False,
-                    readout_amplitudes={qubit: 0.2},
-                    readout_duration=128,
-                )
-                adapter.validate_schedule(schedule)
-                request = adapter.build_execution_request(
-                    schedule=schedule,
-                    config=MeasurementConfig(
-                        n_shots=n_shots,
-                        shot_interval=128,
-                        shot_averaging=False,
-                        time_integration=True,
-                        state_classification=False,
-                    ),
-                )
-                assert isinstance(request.payload, Quel1ExecutionPayload)
-                entry = request.payload.resource_map[alias][0]
-                assert entry["channel_number"] == channel
-                assert entry["target"]["frequency"] == center
-                wave = request.payload.gen_sampled_sequence[alias].sub_sequences[0]
-                ranges = schedule.pulse_schedule.get_pulse_ranges([alias])[alias]
-                index = ranges[0].start + 1
-                values = (
-                    wave.real[index : index + 2] + 1j * wave.imag[index : index + 2]
-                )
-                rf_offset = (
-                    sideband_sign * np.angle(values[1] / values[0]) / (2 * np.pi * 2)
-                )
-                pe = 0.12 + 0.68 * np.exp(
-                    -0.5 * ((center + rf_offset - resonance) / 0.006) ** 2
-                )
+                frequency = _generated_rf_frequency(request.payload, alias, exp)
+                pe = 0.12 + 0.68 * np.exp(-0.5 * ((frequency - resonance) / 0.006) ** 2)
             fits[name] = {
                 qubit: SimpleNamespace(
                     population=np.array([0.98 - pe, pe, 0.02]),
@@ -707,6 +798,26 @@ def test_prepare_quel1_detects_stale_port_settings(
     path = save_reset_settings("Q00", g0e1_frequency_ghz=8.96)
 
     with pytest.raises(RuntimeError, match="readback mismatch"):
+        prepare_g0e1_reset(experiment, "Q00", path=path)
+
+
+def test_prepare_quel1_detects_stale_driver_carrier(
+    experiment, monkeypatch, save_reset_settings
+):
+    """A baseband offset requires the driver and model to use the same carrier."""
+    _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(
+        experiment, "Q00", frequencies_ghz={"Q00": 8.96}, confirm=False
+    )
+    experiment.backend_controller.modify_target_frequency("Q00-g0e1", 8.98)
+    monkeypatch.setattr(
+        experiment,
+        "get_pi_pulse",
+        lambda _: Rect(duration=10, amplitude=0.3, sampling_period=2.0),
+    )
+    path = save_reset_settings("Q00", g0e1_frequency_ghz=8.97)
+
+    with pytest.raises(ValueError, match=r"Driver carrier.*Q00-g0e1"):
         prepare_g0e1_reset(experiment, "Q00", path=path)
 
 

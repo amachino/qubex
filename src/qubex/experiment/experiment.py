@@ -1444,9 +1444,11 @@ class Experiment:
             Label order does not affect registration or selection.
         schedule : PulseSchedule
             Reset drive and any post-drive wait on configured generator targets.
-            All waveforms must use the backend sampling period. Each drive
-            inherits its configured carrier unless set in the schedule. Register
-            with an explicit carrier for a drive under a temporary override.
+            All waveforms must use the backend sampling period and have finite
+            I/Q samples. At least one drive must have nonzero samples. Each
+            drive inherits its configured carrier unless set in the schedule.
+            All explicit carriers must be finite.
+            Register with an explicit carrier for a drive under a temporary override.
 
         Notes
         -----
@@ -1524,7 +1526,8 @@ class Experiment:
         Parameters
         ----------
         schedule : PulseSchedule | MeasurementSchedule
-            Input schedule. If `MeasurementSchedule` is provided, it is used as-is.
+            Input schedule. Use the `off` reset policy with a prebuilt
+            `MeasurementSchedule`.
         n_shots : int | None, optional
             Number of shots.
         shot_interval : TimeLike | None, optional

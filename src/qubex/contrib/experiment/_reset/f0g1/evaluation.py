@@ -11,7 +11,7 @@ from qubex.contrib.experiment._reset.evaluation import (
     _evaluation_calibration,
     _resolve_evaluation_options,
 )
-from qubex.contrib.experiment._reset.support import _prepare_reset_targets
+from qubex.contrib.experiment._reset.quel3 import _prepare_reset_targets
 from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
     _DEFAULT_N_SHOTS,
@@ -77,7 +77,7 @@ def evaluate_f0g1_reset(
     enable_tqdm : bool, optional
         Whether to show GEF acquisition progress.
     plot : bool, optional
-        Whether to display the returned population figure.
+        Whether to display the population sweep and final population heatmap.
 
     Returns
     -------
@@ -86,15 +86,19 @@ def evaluate_f0g1_reset(
         state, with both state axes ordered g/e/f. Endpoint population and
         residual-excitation summaries include analytic standard errors. The
         result also holds the saved YAML parameters, reusable GEF calibration,
-        requested controls, and log-time figure. The dwell-free zero point is
-        stored in the data.
+        requested controls, and a figure with a linear duration axis including
+        the dwell-free zero point.
+        `get_figure("final_populations")` returns the endpoint heatmap.
+        When requested, `data["off_reference"]` contains the drive-off populations
+        and their standard errors, ordered by prepared state and measured state.
+        It also contains bootstrap results when `final_n_bootstrap` is positive.
 
     Notes
     -----
     This function may deploy missing reset aliases. The GEF acquisition uses
     the explicitly constructed pulses under a local `use_reset("off")` scope.
-    Temporary frequency overrides on the calibrated GE, EF, or readout
-    channels raise an error.
+    Temporary frequency overrides on the reset, GE, EF, or readout channels
+    raise an error.
     Analytic errors treat the GEF calibration as fixed.
     """
     options = _resolve_evaluation_options(
@@ -110,7 +114,9 @@ def evaluate_f0g1_reset(
         plot=plot,
     )
     backend, parameters = _load_configured_reset(exp, target, path)
-    _validate_diagnostic_carriers(exp, [target])
+    _validate_diagnostic_carriers(
+        exp, [target], extra_channels=(f"{target}-f0g1", f"{target}-ef-reset")
+    )
     calibration = _evaluation_calibration(
         target, calibration, options.final_n_bootstrap
     )

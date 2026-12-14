@@ -138,23 +138,29 @@ class PulseSchedule:
         ----------
         waveforms : Mapping[str, IQArray | Waveform]
             The sampled waveforms or waveform objects for each channel.
+            All channels must share a sample count and sampling period.
 
         Returns
         -------
         PulseSchedule
             The created pulse schedule.
         """
-        normalized_waveforms: dict[str, IQArray] = {
-            label: values.values if isinstance(values, Waveform) else values
-            for label, values in waveforms.items()
+        pulses = {
+            label: Arbitrary(waveform.values, sampling_period=waveform.sampling_period)
+            if isinstance(waveform, Waveform)
+            else Arbitrary(waveform)
+            for label, waveform in waveforms.items()
         }
 
-        if not len({len(v) for v in normalized_waveforms.values()}) == 1:
-            raise ValueError("Waveforms must have the same length.")
+        if (
+            len({(pulse.length, pulse.sampling_period) for pulse in pulses.values()})
+            != 1
+        ):
+            raise ValueError("Waveforms must have the same length and sampling period.")
 
         with cls() as sched:
-            for label, values in normalized_waveforms.items():
-                sched.add(label, Arbitrary(values))
+            for label, pulse in pulses.items():
+                sched.add(label, pulse)
         return sched
 
     @property
@@ -389,6 +395,7 @@ class PulseSchedule:
             new_sched.add(label, channel.sequence.repeated(n))
             new_sched._channels[label].frequency = channel.frequency
             new_sched._channels[label].target = channel.target
+            new_sched._channels[label].frame = channel.frame
         return new_sched
 
     def inverted(self) -> PulseSchedule:
@@ -1200,12 +1207,18 @@ def _merge_channel_metadata(
     for field_name in ("frequency", "target", "frame"):
         body_value = getattr(body, field_name, None)
         reset_value = getattr(reset, field_name, None)
-        if body_value is None:
-            body_value = reset_value
-        elif reset_value is not None and body_value != reset_value:
-            raise ValueError(
-                f"Channel {label!r} has conflicting {field_name}: "
-                f"body {body_value!r}, reset {reset_value!r}."
+        if body_value is not None and reset_value is not None:
+            matches = (
+                math.isclose(body_value, reset_value, rel_tol=0.0, abs_tol=1e-12)
+                if field_name == "frequency"
+                else body_value == reset_value
             )
-        setattr(channel, field_name, body_value)
+            if not matches:
+                raise ValueError(
+                    f"Channel {label!r} has conflicting {field_name}: "
+                    f"body {body_value!r}, reset {reset_value!r}."
+                )
+        setattr(
+            channel, field_name, reset_value if reset_value is not None else body_value
+        )
     return channel

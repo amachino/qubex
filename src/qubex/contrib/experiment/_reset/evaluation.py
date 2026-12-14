@@ -12,8 +12,10 @@ import plotly.graph_objects as go
 from numpy.typing import NDArray
 from plotly.subplots import make_subplots
 from qxpulse import Blank, PulseSchedule
+from qxvisualizer import DEFAULT_WIDTH
 
 from qubex.analysis import fitting
+from qubex.contrib.experiment._single_shot_batch import _resolve_shot_interval
 from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
     _DEFAULT_N_SHOTS,
@@ -22,7 +24,6 @@ from qubex.contrib.experiment.gef_population_estimation import (
     GefPopulationFit,
     _normalize_bootstrap_calibration_iq,
     _resolve_shot_count,
-    _resolve_shot_interval,
     _validate_calibration,
     _validate_nonnegative_integer,
     measure_gef_populations,
@@ -30,7 +31,7 @@ from qubex.contrib.experiment.gef_population_estimation import (
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
 
-from .support import _append_reset, _grid_duration
+from .waveforms import _append_reset, _grid_duration
 
 _STATES = ("g", "e", "f")
 
@@ -160,7 +161,7 @@ def _population_figure(
     reset_name: str,
     prepared_states: tuple[str, ...],
 ) -> go.Figure:
-    """Plot positive times on a log axis and show analytic errors at the endpoint."""
+    """Plot the full sweep on a linear axis with analytic errors at the endpoint."""
     figure = make_subplots(
         rows=len(prepared_states),
         cols=1,
@@ -169,12 +170,12 @@ def _population_figure(
     )
     for row in range(len(prepared_states)):
         for column, state in enumerate(_STATES):
-            error = np.zeros(durations.size - 1)
+            error = np.zeros(durations.size)
             error[-1] = final_standard_error[row, column]
             figure.add_trace(
                 go.Scatter(
-                    x=durations[1:],
-                    y=populations[1:, row, column],
+                    x=durations,
+                    y=populations[:, row, column],
                     error_y={"type": "data", "array": error},
                     mode="lines+markers",
                     line={"color": fitting.COLORS[column]},
@@ -188,14 +189,61 @@ def _population_figure(
     lower = min(0.0, float(np.min(populations[-1] - final_standard_error)))
     upper = max(1.0, float(np.max(populations[-1] + final_standard_error)))
     figure.update_yaxes(title_text="Population", range=[lower - 0.03, upper + 0.03])
-    figure.update_xaxes(type="log")
+    figure.update_xaxes(type="linear")
     figure.update_xaxes(
         title_text="Drive duration (ns)", row=len(prepared_states), col=1
     )
     figure.update_layout(
         title=f"{reset_name} reset: {target}",
         template="plotly_white",
+        width=DEFAULT_WIDTH,
         height=250 * len(prepared_states),
+    )
+    return figure
+
+
+def _final_population_figure(
+    target: str,
+    duration: float,
+    populations: NDArray[np.float64],
+    standard_error: NDArray[np.float64],
+    *,
+    reset_name: str,
+    prepared_states: tuple[str, ...],
+) -> go.Figure:
+    """Show the final populations and standard errors by initial state."""
+    values = populations.T
+    text = [
+        [
+            f"{value:.2%}<br>± {error:.2%}"
+            for value, error in zip(row, errors, strict=True)
+        ]
+        for row, errors in zip(values, standard_error.T, strict=True)
+    ]
+    figure = go.Figure(
+        go.Heatmap(
+            z=values,
+            x=prepared_states,
+            y=_STATES,
+            text=text,
+            texttemplate="%{text}",
+            hovertemplate="Initial %{x}<br>Final %{y}<br>%{text}<extra></extra>",
+            colorscale="Blues",
+            zmin=0,
+            zmax=1,
+            colorbar={"title": "Population", "tickformat": ".0%"},
+        )
+    )
+    figure.update_xaxes(title_text="Initial state")
+    figure.update_yaxes(title_text="Final state", autorange="reversed")
+    figure.update_layout(
+        title=(
+            f"{reset_name} reset final populations for {target}"
+            f"<br><sup>{duration:g} ns drive · estimate ± standard error</sup>"
+        ),
+        template="plotly_white",
+        width=DEFAULT_WIDTH,
+        height=400,
     )
     return figure
 
@@ -265,15 +313,25 @@ def _evaluate_reset(
         for index in range(last + 1)
     ]
     populations = np.stack([[fit.population for fit in row] for row in grid])
+    final_populations = populations[-1]
     standard_error = np.stack(
         [[fit.population_standard_error for fit in row] for row in grid]
     )
+    final_standard_error = standard_error[-1]
     final_covariance = np.stack([fit.population_covariance for fit in grid[-1]])
     figure = _population_figure(
         target,
         durations,
         populations,
-        standard_error[-1],
+        final_standard_error,
+        reset_name=reset_name,
+        prepared_states=prepared_states,
+    )
+    final_figure = _final_population_figure(
+        target,
+        durations[-1],
+        final_populations,
+        final_standard_error,
         reset_name=reset_name,
         prepared_states=prepared_states,
     )
@@ -283,9 +341,9 @@ def _evaluate_reset(
         "drive_durations_ns": durations,
         "populations": populations,
         "population_standard_error": standard_error,
-        "final_populations": populations[-1],
-        "final_population_standard_error": standard_error[-1],
-        "final_excitation": populations[-1, :, 1:].sum(axis=-1),
+        "final_populations": final_populations,
+        "final_population_standard_error": final_standard_error,
+        "final_excitation": final_populations[:, 1:].sum(axis=-1),
         "final_excitation_standard_error": np.sqrt(
             np.maximum(0.0, final_covariance[:, 1:, 1:].sum(axis=(1, 2)))
         ),
@@ -325,4 +383,5 @@ def _evaluate_reset(
         data["off_reference"] = off_reference
     if options.plot:
         figure.show()
-    return Result(data=data, figure=figure)
+        final_figure.show()
+    return Result(data=data, figure=figure, figures={"final_populations": final_figure})

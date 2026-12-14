@@ -9,14 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-import yaml
 from rich.prompt import Confirm
 
 from qubex.backend.backend_controller import BACKEND_KIND_QUEL1
 from qubex.backend.quel1 import Quel1BackendController
 from qubex.backend.quel1.quel1_backend_constants import LO_STEP_HZ
 from qubex.experiment import Experiment
-from qubex.experiment.experiment_constants import CALIBRATION_DIR
 from qubex.external_devices import ExternalDevicesController
 from qubex.pulse import set_sampling_period
 from qubex.system.config_loader import ConfigLoader
@@ -39,6 +37,8 @@ from qubex.system.target import Target
 from qubex.system.target_registry import TargetRegistry
 from qubex.system.target_type import TargetType
 from qubex.typing import ConfigurationMode
+
+from .parameters import _frequency_hz, _reset_path, _saved_frequencies
 
 if TYPE_CHECKING:
     from qxdriver_quel1.sysconf.db import SystemConfigDatabase
@@ -104,6 +104,13 @@ def configure_g0e1_reset(
         Applied layouts keyed by qubit, or `None` if cancelled. CR directions
         unavailable in the new configuration are also logged.
 
+    Notes
+    -----
+    `exp.reload()` rebuilds the standard model and clears registered reset
+    schedules. To resume g0e1 afterwards, reapply this configuration with the
+    selected targets and exclusions, then prepare and register the reset pulses.
+    Apply the configuration outside `exp.modified_frequencies()` scopes.
+
     Examples
     --------
     >>> exp.connect()
@@ -127,7 +134,7 @@ def configure_g0e1_reset(
     if set(overrides) - set(labels):
         raise ValueError("g0e1 frequency overrides must refer to selected targets.")
     system_id = exp.config_loader.system_id
-    calibration_path = _reset_calibration_path(system_id, path)
+    calibration_path = _reset_path(system_id, path)
     saved = _saved_frequencies(
         calibration_path, system_id, set(labels) - overrides.keys()
     )
@@ -181,6 +188,7 @@ def restore_g0e1_configuration(
     Restore the standard QuEL-1 configuration after using g0e1.
 
     The configuration can be reapplied if a previous restore failed readback.
+    Restore it outside `exp.modified_frequencies()` scopes.
 
     Parameters
     ----------
@@ -236,6 +244,11 @@ def _apply_configuration(
     loader: ConfigLoader,
 ) -> None:
     """Install the staged model, synchronize the driver, and push once."""
+    if exp.ctx.frequency_overrides:
+        raise ValueError(
+            "Exit exp.modified_frequencies() before changing the g0e1 configuration."
+        )
+
     system = loader.get_experiment_system()
     external_devices = ExternalDevicesController(loader.external_devices_config)
     manager = exp.system_manager
@@ -276,51 +289,6 @@ def _apply_configuration(
         manager._cached_state = previous_state  # noqa: SLF001
         raise
     set_sampling_period(exp.measurement.sampling_period)
-
-
-def _reset_calibration_path(system_id: str, path: Path | str | None) -> Path:
-    """Resolve the local g0e1 calibration path."""
-    if path is not None:
-        return Path(path)
-    return Path(CALIBRATION_DIR) / system_id / "g0e1_reset.yaml"
-
-
-def _read_reset_document(path: Path, system_id: str) -> dict[str, Any]:
-    """Read the versioned g0e1 calibration document for this system."""
-    try:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
-        raise ValueError(f"Invalid g0e1 reset calibration in {path}: {exc}") from exc
-    if (
-        not isinstance(document, dict)
-        or type(document.get("schema_version")) is not int
-        or document["schema_version"] != 1
-        or document.get("system_id") != system_id
-        or not isinstance(document.get("data"), dict)
-    ):
-        raise ValueError(f"Invalid version or system ID in g0e1 calibration {path}.")
-    return document
-
-
-def _saved_frequencies(
-    path: Path, system_id: str, labels: set[str]
-) -> dict[str, float]:
-    """Read the portion of the reset calibration needed for port planning."""
-    if not labels:
-        return {}
-    try:
-        data = _read_reset_document(path, system_id)["data"]
-    except FileNotFoundError:
-        return {}
-    result: dict[str, float] = {}
-    for label in sorted(labels.intersection(data)):
-        entry = data[label]
-        frequency = entry.get("g0e1_frequency_ghz") if isinstance(entry, dict) else None
-        if isinstance(frequency, bool) or not isinstance(frequency, (int, float)):
-            raise TypeError(f"Invalid g0e1 frequency for {label} in {path}.")
-        _frequency_hz(frequency, f"g0e1 frequency for {label}")
-        result[label] = float(frequency)
-    return result
 
 
 def _plan_layouts(
@@ -381,6 +349,7 @@ def _plan_layouts(
 
 
 def _estimate_reset_frequency(system: ExperimentSystem, label: str) -> float:
+    """Estimate the reset carrier from the GE and resonator frequencies."""
     qubit = system.get_qubit(label)
     resonator = system.get_resonator(qubit.resonator)
     readout_frequency = next(
@@ -428,34 +397,33 @@ def _plan_control_port(
         lo, cnco, coarse = MixingUtil.calc_lo_cnco(
             index * grid, CNCO_CENTER_CTRL_HZ, port.sideband
         )
-        if (lo, cnco) in seen or max(
-            upper - coarse, coarse - lower
-        ) > _MAX_IF_OFFSET_HZ:
+        required_if_offset = max(upper - coarse, coarse - lower)
+        if (lo, cnco) in seen or required_if_offset > _MAX_IF_OFFSET_HZ:
             continue
         seen.add((lo, cnco))
-        gate = _center_for_required_frequencies(coarse, ge_low, ge_high)
-        pump = _center_for_required_frequencies(coarse, reset_low, reset_high)
-        if gate is None or pump is None:
+        gate_band = _center_for_required_frequencies(coarse, ge_low, ge_high)
+        reset_band = _center_for_required_frequencies(coarse, reset_low, reset_high)
+        if gate_band is None or reset_band is None:
             continue
+        gate_center, gate_margin = gate_band
+        reset_center, reset_margin = reset_band
         cr_center, cr_labels, cr_margin = _center_for_cr(coarse, candidates)
-        margins = (gate[1], pump[1], cr_margin)
-        if_margin = _MAX_IF_OFFSET_HZ - max(
-            max(upper - coarse, coarse - lower),
-            max(
-                (
-                    abs(c["frequency"] - coarse)
-                    for c in candidates
-                    if c["label"] in cr_labels
-                ),
-                default=0.0,
+        margins = (gate_margin, reset_margin, cr_margin)
+        cr_if_offset = max(
+            (
+                abs(cr["frequency"] - coarse)
+                for cr in candidates
+                if cr["label"] in cr_labels
             ),
+            default=0.0,
         )
+        if_margin = _MAX_IF_OFFSET_HZ - max(required_if_offset, cr_if_offset)
         score = (len(cr_labels), min(if_margin, *margins), sum(margins))
         if score <= best_score:
             continue
         best_score = score
-        gate_fnco, _ = MixingUtil.calc_fnco(gate[0], port.sideband, lo, cnco)
-        reset_fnco, _ = MixingUtil.calc_fnco(pump[0], port.sideband, lo, cnco)
+        gate_fnco, _ = MixingUtil.calc_fnco(gate_center, port.sideband, lo, cnco)
+        reset_fnco, _ = MixingUtil.calc_fnco(reset_center, port.sideband, lo, cnco)
         best = {
             "lo": lo,
             "cnco": cnco,
@@ -476,14 +444,6 @@ def _plan_control_port(
             f"[{reset_low / 1e9:g}, {reset_high / 1e9:g}] GHz do not fit the QuEL-1 bandwidth."
         )
     return best
-
-
-def _frequency_hz(value: float, name: str) -> float:
-    """Convert a positive finite carrier frequency from GHz to Hz."""
-    hz = value * 1e9
-    if not math.isfinite(hz) or hz <= 0:
-        raise ValueError(f"{name} must be a finite positive frequency in GHz.")
-    return hz
 
 
 def _center_for_required_frequencies(

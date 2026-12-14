@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -16,8 +15,10 @@ from qubex.backend.quel1 import Quel1BackendController
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentSpec
 from qubex.contrib.experiment._reset.calibration import (
+    _DEFAULT_DECAY_FACTORS,
     _DEFAULT_N_SHOTS,
     _CalibrationAcquisition,
+    _decay_factors,
     _decay_time,
     _grid,
     _peak_index,
@@ -26,13 +27,12 @@ from qubex.contrib.experiment._reset.calibration import (
     _Sweep,
     _sweep_figures,
     _UnresolvedCalibration,
-    _update_reset_file,
 )
-from qubex.contrib.experiment._reset.support import (
+from qubex.contrib.experiment._reset.quel3 import _validate_instrument
+from qubex.contrib.experiment._reset.waveforms import (
     _build_drive_block,
     _grid_duration,
     _ResetTone,
-    _validate_instrument,
 )
 from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
@@ -42,22 +42,23 @@ from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
 from qubex.system import Target
 
-from .configuration import (
-    _estimate_reset_frequency,
-    _read_reset_document,
-    _reset_calibration_path,
+from .configuration import _estimate_reset_frequency
+from .parameters import (
+    _load_or_create_reset_file,
+    _reset_path,
+    _ResetParameters,
+    _save_reset_calibration,
 )
 from .pulses import (
+    _calibrated_reset_tone,
     _configured_reset_target,
     _prepare_reset_target,
-    _ResetParameters,
     _validate_gef_carriers,
     _validate_quel1_carrier,
 )
 
 _G0E1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-50, 11, 6))
 _G0E1_FINE_OFFSETS = tuple(x / 1000 for x in range(-10, 11))
-_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
 _E_POPULATION = 1
 _SWEEP_GROUPS = {
     "g0e1_frequency": ("g0e1_coarse", "g0e1_fine"),
@@ -123,13 +124,7 @@ def _measure_decay(
 ) -> float:
     """Measure the growth of the e population at the selected carrier."""
     stage = "g0e1_decay"
-    durations = np.unique(
-        [run.duration(fine_duration * factor) if factor else 0.0 for factor in factors]
-    )
-    if durations.size < 4:
-        raise _UnresolvedCalibration(
-            f"{stage}: too few distinct durations on the sample grid."
-        )
+    durations = run.decay_durations(fine_duration, factors, stage)
     schedules = {
         str(index): _build_drive_block(
             (tone,),
@@ -142,14 +137,6 @@ def _measure_decay(
     }
     sweep = run.acquire(stage, durations, "Drive duration (ns)", schedules)
     return _decay_time(sweep, _E_POPULATION, stage)
-
-
-def _load_or_create_document(path: Path, system_id: str) -> dict[str, Any]:
-    """Allow a new destination while validating any existing reset document."""
-    try:
-        return _read_reset_document(path, system_id)
-    except FileNotFoundError:
-        return {"schema_version": 1, "system_id": system_id, "data": {}}
 
 
 def calibrate_g0e1_reset(
@@ -166,7 +153,7 @@ def calibrate_g0e1_reset(
     g0e1_fine_offsets_ghz: ArrayLike = _G0E1_FINE_OFFSETS,
     g0e1_fine_target_population: float = 0.5,
     g0e1_fine_duration_bounds_ns: tuple[float, float] = (128, 2048),
-    g0e1_decay_duration_factors: ArrayLike = _DECAY_FACTORS,
+    g0e1_decay_duration_factors: ArrayLike = _DEFAULT_DECAY_FACTORS,
     calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
     calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
@@ -198,7 +185,9 @@ def calibrate_g0e1_reset(
         Target transfer fraction above the coarse background and bounds on the
         fine pulse duration in ns.
     g0e1_decay_duration_factors : array_like, optional
-        Multipliers of the fine pulse duration. Zero keeps only the post-drive wait.
+        Multipliers of the fine duration. Zero measures a drive-off reference
+        with the same post-drive wait. The fit uses at least four distinct
+        positive durations on the sample grid.
     calibration : Mapping[str, GefPopulationCalibration] | None, optional
         Reusable GEF calibration keyed by qubit. When omitted, calibrate once.
     n_shots, calibration_n_shots : int, optional
@@ -218,6 +207,7 @@ def calibrate_g0e1_reset(
     Notes
     -----
     The diagnostic starts in g and applies the single tone followed by a wait.
+    QuEL-1 applies each RF offset in the waveform at the configured carrier.
     Use `evaluate_g0e1_reset()` to assess the full reset with the final GE inversion.
     Acquisition runs with automatic reset off. QuEL-3 may deploy the reset alias.
     """
@@ -231,17 +221,15 @@ def calibrate_g0e1_reset(
     coarse_offsets = _grid("g0e1_coarse_offsets_ghz", g0e1_coarse_offsets_ghz)
     fine_offsets = _grid("g0e1_fine_offsets_ghz", g0e1_fine_offsets_ghz, 5)
     bounds = _grid("g0e1_fine_duration_bounds_ns", g0e1_fine_duration_bounds_ns, 2)
-    factors = _grid("g0e1_decay_duration_factors", g0e1_decay_duration_factors, 4)
-    if bounds.size != 2 or bounds[0] <= 0 or factors[0] < 0:
-        raise ValueError(
-            "Fine duration bounds must be positive and decay factors nonnegative."
-        )
+    if bounds.size != 2 or bounds[0] <= 0:
+        raise ValueError("Fine duration bounds must contain two positive values.")
+    factors = _decay_factors("g0e1_decay_duration_factors", g0e1_decay_duration_factors)
 
     backend, ge, reset_label = _configured_reset_target(exp, target)
     ef_label = _validate_gef_carriers(exp, target)
     system_id = exp.config_loader.system_id
-    destination = _reset_calibration_path(system_id, path).resolve()
-    _load_or_create_document(destination, system_id)
+    destination = _reset_path(system_id, path).resolve()
+    _load_or_create_reset_file(destination, system_id)
     run = _CalibrationAcquisition(
         exp,
         target,
@@ -278,8 +266,7 @@ def calibrate_g0e1_reset(
     # Check diagnostic pulse availability before deploying a missing alias.
     exp.pulse.x180(ge.label)
     exp.pulse.x180(ef_label)
-    instrument = _prepare_reset_target(exp, backend, ge, reset_label, tone.carrier_ghz)
-    resource = instrument if instrument is not None else system.gen_targets[reset_label]
+    resource = _prepare_reset_target(exp, backend, ge, reset_label, tone.carrier_ghz)
     period = run.period
     if isinstance(backend, Quel3BackendController):
         period = max(
@@ -318,9 +305,10 @@ def calibrate_g0e1_reset(
         frequency = _quadratic_center(fine, peak, _E_POPULATION, stage)
         data["g0e1_frequency_ghz"] = frequency
         stage = "g0e1_decay"
-        tau = _measure_decay(
-            run, replace(tone, carrier_ghz=frequency), duration, factors
+        decay_tone = _calibrated_reset_tone(
+            exp, backend, reset_label, frequency, amplitude, period
         )
+        tau = _measure_decay(run, decay_tone, duration, factors)
     except _UnresolvedCalibration as exc:
         data.update(success=False, failed_stage=stage, message=str(exc))
     else:
@@ -331,21 +319,17 @@ def calibrate_g0e1_reset(
             ramp_duration_ns=run.ramp,
             wait_duration_ns=run.wait,
             calibrated_at=datetime.now(timezone.utc).isoformat(),
-        ).model_dump()
-
-        def update() -> dict[str, object]:
-            document = _load_or_create_document(destination, system_id)
-            document["data"][target] = parameters
-            return document
-
-        _update_reset_file(destination, update)
+        )
+        saved_parameters = _save_reset_calibration(
+            destination, system_id, target, parameters
+        )
         data.update(
             success=True,
             failed_stage=None,
             message=None,
             tau_ge_ns=tau,
             path=destination,
-            reset_parameters=parameters,
+            reset_parameters=saved_parameters,
         )
 
     data["calibration"] = run.calibration

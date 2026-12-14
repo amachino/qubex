@@ -403,23 +403,10 @@ class Quel1MeasurementBackendAdapter:
         resource_map_by_lookup_target = self._backend_controller.get_resource_map(
             resource_lookup_targets
         )
-        resource_map: dict[str, list[dict[str, Any]]] = {}
-        for target, lookup_target in resource_lookup_target_by_target.items():
-            resources = resource_map_by_lookup_target[lookup_target]
-            frequency = self._resolve_schedule_frequency(
-                pulse_schedule=schedule.pulse_schedule, target=target
-            )
-            if frequency is not None:
-                # The QuEL-1 converter recomputes modulation from the target carrier.
-                # Copy the target settings because the driver shares them across shots.
-                resources = [
-                    {
-                        **resource,
-                        "target": {**resource["target"], "frequency": frequency},
-                    }
-                    for resource in resources
-                ]
-            resource_map[target] = resources
+        resource_map = {
+            target: resource_map_by_lookup_target[lookup_target]
+            for target, lookup_target in resource_lookup_target_by_target.items()
+        }
         payload = Quel1ExecutionPayload(
             gen_sampled_sequence=gen_sampled_sequence,
             cap_sampled_sequence=cap_sampled_sequence,

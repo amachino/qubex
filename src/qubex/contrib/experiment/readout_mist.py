@@ -24,10 +24,8 @@ from scipy.optimize import OptimizeResult, least_squares
 from scipy.stats import chi2
 
 from qubex.analysis import fitting
-from qubex.contrib.experiment.gef_population_estimation import (
-    _resolve_shot_interval,
-    measure_gef_populations,
-)
+from qubex.contrib.experiment._single_shot_batch import _resolve_shot_interval
+from qubex.contrib.experiment.gef_population_estimation import measure_gef_populations
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
 from qubex.pulse import Blank, PulseSchedule

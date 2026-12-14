@@ -152,6 +152,7 @@ class MeasurementExecutionService:
             measurement_defaults=getattr(
                 self.experiment_system, "measurement_defaults", None
             ),
+            sampling_period=self.sampling_period,
         )
 
     @property

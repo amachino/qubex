@@ -21,9 +21,9 @@ from plotly.subplots import make_subplots
 from scipy.linalg import expm
 
 from qubex.analysis import fitting
+from qubex.contrib.experiment._single_shot_batch import _resolve_shot_interval
 from qubex.contrib.experiment.gef_population_estimation import (
     GefPopulationCalibration,
-    _resolve_shot_interval,
     measure_gef_populations,
 )
 from qubex.experiment import Experiment

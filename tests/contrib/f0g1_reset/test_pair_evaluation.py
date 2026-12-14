@@ -174,7 +174,10 @@ def test_pair_evaluation_plots_marginals_with_covariance_errors(session):
     assert layout["coloraxis"]["cmax"] == pytest.approx(0.1, abs=1e-12)
 
 
-@pytest.mark.parametrize("label", ["Q064", "Q065-ef", "RQ065", "Q064-Q065"])
+@pytest.mark.parametrize(
+    "label",
+    ["Q064", "Q065-ef", "RQ065", "Q064-Q065", "Q064-f0g1", "Q064-ef-reset"],
+)
 def test_pair_evaluation_rejects_temporary_calibrated_carrier_overrides(session, label):
     """Detuning a gate or diagnostic channel is detected before hardware preparation."""
     session.exp.ctx.frequency_overrides = {label: 4.2}

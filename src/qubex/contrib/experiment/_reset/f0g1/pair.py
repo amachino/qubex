@@ -13,14 +13,14 @@ from numpy.typing import NDArray
 from plotly.subplots import make_subplots
 from qxpulse import CrossResonance, PulseSchedule, VirtualZ
 
-from qubex.contrib.experiment._reset.support import _append_reset, _grid_duration
+from qubex.contrib.experiment._reset.waveforms import _append_reset, _grid_duration
+from qubex.contrib.experiment._single_shot_batch import _resolve_shot_interval
 from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
     _DEFAULT_N_SHOTS,
     GefPopulationCalibration,
     GefPopulationFit,
     _resolve_shot_count,
-    _resolve_shot_interval,
     _validate_calibration,
     measure_gef_populations,
 )
@@ -290,8 +290,8 @@ def evaluate_f0g1_pair_reset(
 
     Notes
     -----
-    Temporary frequency overrides on the pair's GE, EF, readout, or CR
-    channels raise an error before acquisition.
+    Temporary frequency overrides on the reset tones or the pair's GE, EF,
+    readout, or CR channels raise an error before acquisition.
     """
     targets = [control_qubit, target_qubit]
     n_shots = _resolve_shot_count(
@@ -311,7 +311,13 @@ def evaluate_f0g1_pair_reset(
             raise TypeError(f"{option} must be boolean.")
 
     _validate_diagnostic_carriers(
-        exp, targets, extra_channels=(f"{control_qubit}-{target_qubit}",)
+        exp,
+        targets,
+        extra_channels=(
+            f"{control_qubit}-f0g1",
+            f"{control_qubit}-ef-reset",
+            f"{control_qubit}-{target_qubit}",
+        ),
     )
     preparations = _pair_preparations(exp, control_qubit, target_qubit)
     reset = prepare_f0g1_pair_reset(exp, control_qubit, target_qubit, path=path)

@@ -14,10 +14,9 @@ from scipy.linalg import block_diag
 
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
-from qubex.measurement.measurement_defaults import resolve_measurement_defaults
 from qubex.pulse import PulseSchedule
 
-from ._single_shot_batch import measure_single_shot_batch
+from ._single_shot_batch import _resolve_shot_interval, measure_single_shot_batch
 
 _CALIBRATION_STEPS = {
     "c1": (),
@@ -1090,20 +1089,6 @@ def _resolve_shot_count(value: int | None, *, name: str, default: int) -> int:
     if resolved < 2:
         raise ValueError(f"{name} must be at least two.")
     return int(resolved)
-
-
-def _resolve_shot_interval(exp: Experiment, value: float | None) -> float:
-    """Resolve the nonnegative wait using the configured default when omitted."""
-    if value is None:
-        value = resolve_measurement_defaults(
-            exp.ctx.experiment_system.measurement_defaults
-        ).execution.shot_interval_ns
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise TypeError("shot_interval must be a real number.")
-    interval = float(value)
-    if not np.isfinite(interval) or interval < 0.0:
-        raise ValueError("shot_interval must be nonnegative and finite.")
-    return interval
 
 
 def _validate_nonnegative_integer(value: object, *, name: str) -> int:

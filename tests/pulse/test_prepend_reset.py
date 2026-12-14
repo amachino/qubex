@@ -92,6 +92,19 @@ def test_prepend_reset_merges_metadata_and_retains_independent_inputs():
     assert prepend_reset(body, reset=reset).get_frequency("Q00") == 4.0
 
 
+def test_prepend_reset_preserves_the_reset_carrier_despite_roundoff():
+    """Equivalent carriers are combined at the registered reset frequency."""
+    body = PulseSchedule([PulseChannel("Q00", frequency=np.nextafter(4.1, np.inf))])
+    body.add("Q00", Arbitrary([0.1]))
+    reset = PulseSchedule([PulseChannel("Q00", frequency=4.1)])
+    reset.add("Q00", Arbitrary([0.2]))
+
+    schedule = prepend_reset(body, reset=reset)
+
+    assert schedule.get_frequency("Q00") == 4.1
+    assert schedule.get_sampled_sequence("Q00") == pytest.approx([0.2, 0.1])
+
+
 @pytest.mark.parametrize(
     ("attribute", "body_value", "reset_value"),
     [("frequency", 4.0, 4.1), ("target", "Q00", "Q01"), ("frame", "ge", "ef")],
@@ -115,6 +128,17 @@ def test_prepend_reset_rejects_frame_shift_on_a_shared_channel():
 
     with pytest.raises(ValueError, match=r"Q00.*frame shift"):
         prepend_reset(body, reset=reset)
+
+
+def test_prepend_reset_checks_the_frame_of_a_repeated_body():
+    """Repeating a body retains the frame checked when applying a reset."""
+    body = PulseSchedule([PulseChannel("Q00", frame="ge")])
+    body.add("Q00", Arbitrary([0.1]))
+    reset = PulseSchedule([PulseChannel("Q00", frame="ef")])
+    reset.add("Q00", Arbitrary([0.2]))
+
+    with pytest.raises(ValueError, match=r"Q00.*conflicting frame"):
+        prepend_reset(body.repeated(2), reset=reset)
 
 
 @pytest.mark.parametrize("body_periods", [(0.8,), (0.4, 0.8)])
