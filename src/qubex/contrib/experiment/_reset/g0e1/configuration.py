@@ -285,8 +285,8 @@ def _reset_calibration_path(system_id: str, path: Path | str | None) -> Path:
     return Path(CALIBRATION_DIR) / system_id / "g0e1_reset.yaml"
 
 
-def _read_reset_data(path: Path, system_id: str) -> dict[str, object]:
-    """Read the target entries from a versioned g0e1 calibration file."""
+def _read_reset_document(path: Path, system_id: str) -> dict[str, Any]:
+    """Read the versioned g0e1 calibration document for this system."""
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
@@ -299,7 +299,7 @@ def _read_reset_data(path: Path, system_id: str) -> dict[str, object]:
         or not isinstance(document.get("data"), dict)
     ):
         raise ValueError(f"Invalid version or system ID in g0e1 calibration {path}.")
-    return document["data"]
+    return document
 
 
 def _saved_frequencies(
@@ -309,7 +309,7 @@ def _saved_frequencies(
     if not labels:
         return {}
     try:
-        data = _read_reset_data(path, system_id)
+        data = _read_reset_document(path, system_id)["data"]
     except FileNotFoundError:
         return {}
     result: dict[str, float] = {}

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -17,13 +16,15 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from qxpulse import Blank, FlatTop, PulseArray, PulseChannel, PulseSchedule
+from qxpulse import PulseSchedule
 from typing_extensions import Self
 
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.contrib.experiment._reset.support import (
+    _build_drive_block,
     _grid_duration,
     _prepare_reset_targets,
+    _ResetTone,
 )
 from qubex.experiment import Experiment
 from qubex.experiment.experiment_constants import CALIBRATION_DIR
@@ -146,48 +147,6 @@ def _build_reset_schedule(
         wait=wait,
         sampling_period=sampling_period,
     )
-
-
-@dataclass(frozen=True)
-class _ResetTone:
-    """Describe one reset tone and its baseband offset from a fixed carrier."""
-
-    label: str
-    carrier_ghz: float
-    amplitude: float
-    detuning_ghz: float = 0.0
-
-
-def _build_drive_block(
-    tones: Sequence[_ResetTone],
-    *,
-    drive: float,
-    ramp: float,
-    wait: float,
-    sampling_period: float,
-) -> PulseSchedule:
-    """Build simultaneous tones on prevalidated timings and add a common wait."""
-    channels = [
-        PulseChannel(tone.label, sequence=PulseArray(sampling_period=sampling_period))
-        for tone in tones
-    ]
-    with PulseSchedule(channels) as schedule:
-        for tone in tones:
-            if drive:
-                schedule.add(
-                    tone.label,
-                    FlatTop(
-                        duration=drive,
-                        tau=ramp,
-                        amplitude=tone.amplitude,
-                        type="RaisedCosine",
-                        sampling_period=sampling_period,
-                    ).detuned(tone.detuning_ghz),
-                )
-            if wait:
-                schedule.add(tone.label, Blank(wait, sampling_period=sampling_period))
-            schedule.set_frequency(tone.label, tone.carrier_ghz)
-    return schedule
 
 
 def _configured_backend(exp: Experiment, target: str) -> Quel3BackendController:

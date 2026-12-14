@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
-from qxpulse import PulseSchedule
+from qxpulse import Blank, FlatTop, PulseArray, PulseChannel, PulseSchedule
 
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentSpec
@@ -119,4 +120,46 @@ def _append_reset(preparation: PulseSchedule, reset: PulseSchedule) -> PulseSche
         schedule.barrier()
         schedule.call(reset)
         schedule.set_frequencies(reset.get_frequencies())
+    return schedule
+
+
+@dataclass(frozen=True)
+class _ResetTone:
+    """Describe one reset tone and its baseband offset from a fixed carrier."""
+
+    label: str
+    carrier_ghz: float
+    amplitude: float
+    detuning_ghz: float = 0.0
+
+
+def _build_drive_block(
+    tones: Sequence[_ResetTone],
+    *,
+    drive: float,
+    ramp: float,
+    wait: float,
+    sampling_period: float,
+) -> PulseSchedule:
+    """Build simultaneous tones on prevalidated timings and add a common wait."""
+    channels = [
+        PulseChannel(tone.label, sequence=PulseArray(sampling_period=sampling_period))
+        for tone in tones
+    ]
+    with PulseSchedule(channels) as schedule:
+        for tone in tones:
+            if drive:
+                schedule.add(
+                    tone.label,
+                    FlatTop(
+                        duration=drive,
+                        tau=ramp,
+                        amplitude=tone.amplitude,
+                        type="RaisedCosine",
+                        sampling_period=sampling_period,
+                    ).detuned(tone.detuning_ghz),
+                )
+            if wait:
+                schedule.add(tone.label, Blank(wait, sampling_period=sampling_period))
+            schedule.set_frequency(tone.label, tone.carrier_ghz)
     return schedule

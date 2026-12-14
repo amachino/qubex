@@ -6,13 +6,16 @@ from datetime import datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, field_validator
-from qxpulse import Blank, FlatTop, PulseArray, PulseChannel, PulseSchedule, Waveform
+from qxpulse import PulseSchedule, Waveform
 
 from qubex.backend.quel1 import Quel1BackendController
 from qubex.backend.quel3 import Quel3BackendController
+from qubex.backend.quel3.models import InstrumentSpec
 from qubex.contrib.experiment._reset.support import (
+    _build_drive_block,
     _grid_duration,
     _prepare_reset_targets,
+    _ResetTone,
     _validate_instrument,
 )
 from qubex.experiment import Experiment
@@ -23,7 +26,7 @@ from qubex.system.quel1.quel1_system_constants import AWG_MAX_HZ
 from .configuration import (
     _MAX_IF_OFFSET_HZ,
     _frequency_hz,
-    _read_reset_data,
+    _read_reset_document,
     _reset_calibration_path,
     _validate_port_readback,
 )
@@ -127,7 +130,7 @@ def _load_reset_parameters(
     """Read and validate the saved reset settings for one qubit."""
     system_id = exp.config_loader.system_id
     source = _reset_calibration_path(system_id, path)
-    data = _read_reset_data(source, system_id)
+    data = _read_reset_document(source, system_id)["data"]
     if target not in data:
         raise ValueError(f"No g0e1 reset settings for {target!r} in {source}.")
     try:
@@ -148,17 +151,30 @@ def _ge_pi_pulse(exp: Experiment, label: str) -> Waveform:
         return exp.get_pi_pulse(label)
 
 
+def _validate_gef_carriers(exp: Experiment, target: str) -> str:
+    """Protect the EF and readout carriers and return the EF analyzer label."""
+    ef_label = exp.ctx.resolve_ef_label(target)
+    labels = {ef_label, exp.ctx.resolve_read_label(target)}
+    conflicts = labels.intersection(exp.ctx.frequency_overrides)
+    if conflicts:
+        raise ValueError(
+            f"Remove temporary frequency overrides for {', '.join(sorted(conflicts))} "
+            "before acquiring g0e1 reset populations."
+        )
+    return ef_label
+
+
 def _prepare_reset_target(
     exp: Experiment,
     backend: Quel1BackendController | Quel3BackendController,
     ge: Target,
     reset_label: str,
     frequency: float,
-) -> None:
+) -> InstrumentSpec | None:
     """Verify the dedicated QuEL-1 channel or deploy the missing QuEL-3 alias."""
     if isinstance(backend, Quel1BackendController):
         _verify_quel1_targets(exp, backend, ge, reset_label, frequency)
-        return
+        return None
 
     port = ge.channel.port
     if not isinstance(port.number, int):
@@ -176,9 +192,10 @@ def _prepare_reset_target(
     _validate_instrument(
         instrument, f"{port.box_id}:tx_p{port.number:02d}", ge.frequency
     )
-    _prepare_reset_targets(
+    instruments = _prepare_reset_targets(
         exp, backend, ge.qubit, {reset_label: frequency}, control_port=port
     )
+    return instruments[reset_label]
 
 
 def _build_reset_schedule(
@@ -210,25 +227,18 @@ def _build_reset_schedule(
             f"The GE pi pulse must be nonempty and sampled at {period:g} ns."
         )
 
-    channels = [
-        PulseChannel(label, sequence=PulseArray(sampling_period=period))
-        for label in (reset_label, ge_label)
-    ]
-    with PulseSchedule(channels) as schedule:
-        schedule.add(
-            reset_label,
-            FlatTop(
-                duration=drive,
-                tau=ramp,
-                amplitude=parameters.g0e1_amplitude,
-                sampling_period=period,
+    with _build_drive_block(
+        (
+            _ResetTone(
+                reset_label, parameters.g0e1_frequency_ghz, parameters.g0e1_amplitude
             ),
-        )
-        if wait:
-            schedule.add(reset_label, Blank(wait, sampling_period=period))
-        schedule.barrier()
+        ),
+        drive=drive,
+        ramp=ramp,
+        wait=wait,
+        sampling_period=period,
+    ) as schedule:
         schedule.add(ge_label, pi)
-        schedule.set_frequency(reset_label, parameters.g0e1_frequency_ghz)
     if word_length is not None:
         samples = schedule.length
         padding = -samples % word_length
@@ -281,14 +291,19 @@ def _verify_quel1_targets(
                 "Run configure_g0e1_reset again."
             )
     _validate_port_readback(ge.qubit, port, backend.dump_port(port.box_id, port.number))
-    for target, carrier in ((ge, ge.frequency), (reset, frequency_ghz)):
-        carrier_hz = carrier * 1e9
-        channel = target.channel
-        if (
-            abs(carrier_hz - channel.fine_frequency) >= AWG_MAX_HZ
-            or abs(carrier_hz - channel.coarse_frequency) > _MAX_IF_OFFSET_HZ
-        ):
-            raise ValueError(
-                f"{target.label!r} at {carrier:g} GHz is outside the configured band. "
-                "Run configure_g0e1_reset with the saved calibration."
-            )
+    _validate_quel1_carrier(ge, ge.frequency)
+    _validate_quel1_carrier(reset, frequency_ghz)
+
+
+def _validate_quel1_carrier(target: Target, frequency_ghz: float) -> None:
+    """Check a carrier against the configured QuEL-1 AWG and IF bands."""
+    carrier_hz = _frequency_hz(frequency_ghz, target.label)
+    channel = target.channel
+    if (
+        abs(carrier_hz - channel.fine_frequency) >= AWG_MAX_HZ
+        or abs(carrier_hz - channel.coarse_frequency) > _MAX_IF_OFFSET_HZ
+    ):
+        raise ValueError(
+            f"{target.label!r} at {frequency_ghz:g} GHz is outside the configured band. "
+            "Run configure_g0e1_reset with the required center and sweep width."
+        )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -14,12 +15,16 @@ from rich.prompt import Confirm
 from qubex import Experiment
 from qubex.backend.quel1 import Quel1BackendExecutionResult
 from qubex.backend.quel1.quel1_execution_payload import Quel1ExecutionPayload
+from qubex.contrib.experiment._reset import calibration as acquisition
 from qubex.contrib.experiment.g0e1_reset import (
+    calibrate_g0e1_reset,
     configure_g0e1_reset,
     evaluate_g0e1_reset,
     prepare_g0e1_reset,
     restore_g0e1_configuration,
 )
+from qubex.contrib.experiment.gef_population_estimation import GefPopulationCalibration
+from qubex.experiment.models.result import Result
 from qubex.measurement.adapters.quel1_backend_adapter import (
     Quel1MeasurementBackendAdapter,
 )
@@ -554,6 +559,122 @@ def test_evaluation_builds_quel1_requests_with_shared_ge_ef_channel(
     )
     assert backend.get_resource_map([alias])[alias][0]["target"]["frequency"] == center
     push.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("qubit", "center", "channel"), [("Q00", 8.96, 2), ("Q04", 5.475, 1)]
+)
+def test_calibration_uses_configured_quel1_carrier(
+    experiment, monkeypatch, tmp_path, qubit, center, channel
+):
+    """Compile the fixed-carrier sweep on the dedicated channel with correct RF offsets."""
+    push = _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(
+        experiment, qubit, frequencies_ghz={qubit: center}, confirm=False
+    )
+    monkeypatch.setattr(
+        experiment.pulse, "x180", lambda _: Rect(duration=10, amplitude=0.3)
+    )
+    backend = experiment.backend_controller
+    adapter = Quel1MeasurementBackendAdapter(
+        backend_controller=backend, experiment_system=experiment.experiment_system
+    )
+    alias = f"{qubit}-g0e1"
+    sideband_sign = -1 if experiment.targets[alias].sideband == "L" else 1
+    acquired = {qubit: GefPopulationCalibration(qubit, np.zeros((3, 5)), {}, {}, 10)}
+    resonance = center - 0.01
+    tau = 300.36
+
+    def measure(exp, *, sequences, n_shots, progress_label, **_):
+        fits = {}
+        for name, pulse_schedule in sequences.items():
+            carrier = pulse_schedule.get_frequency(alias)
+            if progress_label == "g0e1 decay":
+                assert carrier == pytest.approx(resonance, abs=0.0001)
+                duration = pulse_schedule.duration - 256
+                pe = 0.1 + 0.72 * (1 - np.exp(-duration / tau))
+            else:
+                assert carrier == center
+                schedule = exp.build_measurement_schedule(
+                    pulse_schedule,
+                    final_measurement=True,
+                    readout_amplification=False,
+                    readout_amplitudes={qubit: 0.2},
+                    readout_duration=128,
+                )
+                adapter.validate_schedule(schedule)
+                request = adapter.build_execution_request(
+                    schedule=schedule,
+                    config=MeasurementConfig(
+                        n_shots=n_shots,
+                        shot_interval=128,
+                        shot_averaging=False,
+                        time_integration=True,
+                        state_classification=False,
+                    ),
+                )
+                assert isinstance(request.payload, Quel1ExecutionPayload)
+                entry = request.payload.resource_map[alias][0]
+                assert entry["channel_number"] == channel
+                assert entry["target"]["frequency"] == center
+                wave = request.payload.gen_sampled_sequence[alias].sub_sequences[0]
+                ranges = schedule.pulse_schedule.get_pulse_ranges([alias])[alias]
+                index = ranges[0].start + 1
+                values = (
+                    wave.real[index : index + 2] + 1j * wave.imag[index : index + 2]
+                )
+                rf_offset = (
+                    sideband_sign * np.angle(values[1] / values[0]) / (2 * np.pi * 2)
+                )
+                pe = 0.12 + 0.68 * np.exp(
+                    -0.5 * ((center + rf_offset - resonance) / 0.006) ** 2
+                )
+            fits[name] = {
+                qubit: SimpleNamespace(
+                    population=np.array([0.98 - pe, pe, 0.02]),
+                    population_standard_error=np.full(3, 0.002),
+                )
+            }
+        return Result(data={"fits": fits, "calibration": acquired})
+
+    monkeypatch.setattr(acquisition, "measure_gef_populations", measure)
+    result = calibrate_g0e1_reset(
+        experiment, qubit, path=tmp_path / "reset.yaml", plot=False
+    )
+
+    assert result.data["success"] is True, result.data["message"]
+    assert result.data["tau_ge_ns"] == pytest.approx(tau)
+    assert result.data["reset_parameters"]["drive_duration_ns"] == 3004
+    assert backend.get_resource_map([alias])[alias][0]["target"]["frequency"] == center
+    push.assert_called_once()
+
+
+def test_calibration_rejects_out_of_band_quel1_sweep_before_acquisition(
+    experiment, monkeypatch, tmp_path
+):
+    """Reject any coarse point outside the configured band before taking shots."""
+    _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(
+        experiment, "Q00", frequencies_ghz={"Q00": 8.96}, confirm=False
+    )
+    monkeypatch.setattr(
+        experiment.pulse, "x180", lambda _: Rect(duration=10, amplitude=0.3)
+    )
+    measure = Mock()
+    monkeypatch.setattr(acquisition, "measure_gef_populations", measure)
+    path = tmp_path / "reset.yaml"
+
+    with pytest.raises(ValueError, match="outside the configured band"):
+        calibrate_g0e1_reset(
+            experiment,
+            "Q00",
+            path=path,
+            g0e1_coarse_offsets_ghz=[0, 0.01, 0.8],
+            plot=False,
+        )
+
+    measure.assert_not_called()
+    assert not path.exists()
 
 
 def test_prepare_quel1_requires_dedicated_configuration(

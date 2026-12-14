@@ -3,61 +3,51 @@
 from __future__ import annotations
 
 import math
-import os
-import stat
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from numbers import Real
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from threading import Lock
-from typing import cast
 
 import numpy as np
 import plotly.graph_objects as go
-import yaml
 from numpy.typing import ArrayLike, NDArray
-from qxpulse.waveform import floor_to_sampling_period
+from scipy.optimize import curve_fit
 
+from qubex.contrib.experiment._reset.calibration import (
+    _DEFAULT_N_SHOTS,
+    _CalibrationAcquisition,
+    _decay_time,
+    _grid,
+    _peak_index,
+    _positive,
+    _quadratic_center,
+    _Sweep,
+    _sweep_figures,
+    _UnresolvedCalibration,
+    _update_reset_file,
+)
 from qubex.contrib.experiment._reset.support import (
     _append_reset,
+    _build_drive_block,
     _grid_duration,
     _prepare_reset_targets,
+    _ResetTone,
     _validate_instrument,
 )
 from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
     GefPopulationCalibration,
-    GefPopulationFit,
-    _resolve_shot_count,
-    _resolve_shot_interval,
-    _validate_calibration,
-    measure_gef_populations,
 )
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
 
-from ._calibration_analysis import (
-    _decay_time,
-    _gaussian_center,
-    _join_sweeps,
-    _peak_index,
-    _quadratic_center,
-    _Sweep,
-    _sweep_figures,
-    _UnresolvedCalibration,
-)
 from .pulses import (
-    _build_drive_block,
     _configured_backend,
     _preparations,
     _read_reset_file,
     _reset_path,
     _ResetFile,
     _ResetParameters,
-    _ResetTone,
     _validate_diagnostic_carriers,
 )
 
@@ -67,8 +57,11 @@ _EF_COARSE_OFFSETS = tuple(x / 1000 for x in range(-60, 13, 4))
 _EF_FINE_OFFSETS = tuple(x / 4000 for x in range(-16, 17))
 _EF_REFINEMENT_OFFSETS = (-0.000375, -0.000125, 0.000125, 0.000375)
 _DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
-_DEFAULT_N_SHOTS = 2048
-_RESET_FILE_LOCK = Lock()
+_SWEEP_GROUPS = {
+    "f0g1_frequency": ("f0g1_coarse", "f0g1_fine"),
+    "f0g1_decay": ("f0g1_decay",),
+    "ef_frequency": ("ef_coarse", "ef_fine"),
+}
 
 
 @dataclass(frozen=True)
@@ -94,40 +87,8 @@ class F0G1DriveCalibration:
         return self.frequency_ghz is not None and self.tau_fg_ns is not None
 
 
-def _positive(name: str, value: float) -> float:
-    """Validate one physical or sweep parameter that must be positive."""
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise TypeError(f"{name} must be a real number.")
-    resolved = float(value)
-    if not np.isfinite(resolved) or resolved <= 0.0:
-        raise ValueError(f"{name} must be positive and finite.")
-    return resolved
-
-
-def _grid(name: str, values: ArrayLike, minimum_size: int = 3) -> NDArray[np.float64]:
-    """Require finite, strictly increasing sweep coordinates."""
-    raw = np.asarray(values, dtype=object)
-    if raw.ndim != 1 or raw.size < minimum_size:
-        raise ValueError(f"{name} must contain at least {minimum_size} coordinates.")
-    if any(isinstance(value, bool) or not isinstance(value, Real) for value in raw):
-        raise TypeError(f"{name} must contain real numbers.")
-    grid = np.asarray(raw, dtype=np.float64)
-    if not np.all(np.isfinite(grid)) or np.any(np.diff(grid) <= 0):
-        raise ValueError(f"{name} must be finite and strictly increasing.")
-    return grid
-
-
-def _ceil_duration(duration: float, period: float) -> float:
-    """Round a derived duration upward, preserving values already on the grid."""
-    samples = duration / period
-    nearest = round(samples)
-    if math.isclose(samples, nearest, rel_tol=0, abs_tol=1e-8):
-        return nearest * period
-    return math.ceil(samples) * period
-
-
-class _CalibrationRun:
-    """Build, acquire and retain sweeps that share one GEF calibration."""
+class _CalibrationRun(_CalibrationAcquisition):
+    """Construct and validate the f0g1 and EF calibration pulses."""
 
     def __init__(
         self,
@@ -142,42 +103,21 @@ class _CalibrationRun:
         shot_interval: float | None,
         enable_tqdm: bool,
     ) -> None:
-        self.exp = exp
-        self.target = target
         self.backend = _configured_backend(exp, target)
-        self.period = exp.ctx.measurement.sampling_period
-        self.ramp = _grid_duration(
-            "ramp_duration_ns",
-            _positive("ramp_duration_ns", ramp_duration_ns),
-            self.period,
+        super().__init__(
+            exp,
+            target,
+            sampling_period=exp.ctx.measurement.sampling_period,
+            ramp_duration_ns=ramp_duration_ns,
+            wait_duration_ns=wait_duration_ns,
+            calibration=calibration,
+            n_shots=n_shots,
+            calibration_n_shots=calibration_n_shots,
+            shot_interval=shot_interval,
+            enable_tqdm=enable_tqdm,
         )
-        if isinstance(wait_duration_ns, bool) or not isinstance(wait_duration_ns, Real):
-            raise TypeError("wait_duration_ns must be a real number.")
-        self.wait = _grid_duration("wait_duration_ns", wait_duration_ns, self.period)
-        if self.ramp == 0 or wait_duration_ns < 0:
-            raise ValueError("A reset requires a positive ramp and nonnegative wait.")
-        if calibration is not None:
-            _validate_calibration([target], calibration)
-        self.calibration = calibration
-        self.n_shots = _resolve_shot_count(
-            n_shots, name="n_shots", default=_DEFAULT_N_SHOTS
-        )
-        self.calibration_n_shots = None
-        if calibration is None:
-            self.calibration_n_shots = _resolve_shot_count(
-                calibration_n_shots,
-                name="calibration_n_shots",
-                default=_DEFAULT_CALIBRATION_N_SHOTS,
-            )
-        self.shot_interval = _resolve_shot_interval(exp, shot_interval)
-        self.enable_tqdm = enable_tqdm
         self.preparations = _preparations(exp, target)
-        self.sweeps: dict[str, _Sweep] = {}
         self.stage = ""
-
-    def duration(self, value: float) -> float:
-        """Make room for both ramps and align a derived duration to the backend grid."""
-        return _ceil_duration(max(2 * self.ramp, value), self.period)
 
     def frequency_sweep(
         self,
@@ -235,32 +175,7 @@ class _CalibrationRun:
             )
             for index, (duration, tones) in enumerate(points)
         }
-        with self.exp.use_reset("off"):
-            result = measure_gef_populations(
-                self.exp,
-                targets=[self.target],
-                sequences=schedules,
-                calibration=self.calibration,
-                n_shots=self.n_shots,
-                calibration_n_shots=self.calibration_n_shots,
-                shot_interval=self.shot_interval,
-                n_bootstrap=0,
-                enable_tqdm=self.enable_tqdm,
-                progress_label=stage.replace("_", " "),
-            )
-        self.calibration = cast(
-            Mapping[str, GefPopulationCalibration], result.data["calibration"]
-        )
-        fits = cast(Mapping[str, Mapping[str, GefPopulationFit]], result.data["fits"])
-        selected = [fits[name][self.target] for name in schedules]
-        sweep = _Sweep(
-            coordinates,
-            np.stack([fit.population for fit in selected]),
-            np.stack([fit.population_standard_error for fit in selected]),
-            axis,
-        )
-        self.sweeps[stage] = sweep
-        return sweep
+        return self.acquire(stage, coordinates, axis, schedules)
 
     def _validate_sweep_band(
         self, points: Sequence[tuple[float, tuple[_ResetTone, ...]]]
@@ -313,7 +228,9 @@ def _find_f0g1_frequency(
     fine = run.frequency_sweep(
         "f0g1_fine", "f", (), tone, coarse.x[peak] + fine_offsets, duration
     )
-    return _quadratic_center(fine, _peak_index(fine, 0, "f0g1_fine")), duration
+    return _quadratic_center(
+        fine, _peak_index(fine, 0, "f0g1_fine"), 0, "f0g1_fine"
+    ), duration
 
 
 def _measure_f0g1_decay(
@@ -337,7 +254,9 @@ def _measure_f0g1_decay(
             durations,
             "Drive duration (ns)",
             [(float(time), (tone,)) for time in durations],
-        )
+        ),
+        0,
+        "f0g1_decay",
     )
 
 
@@ -439,18 +358,7 @@ def calibrate_f0g1_drive(
     )
     if coarse_duration < 2 * run.ramp:
         raise ValueError("f0g1_coarse_duration_ns must allow for both ramps.")
-    fine_bounds = (
-        run.duration(float(bounds[0])),
-        _grid_duration(
-            "fine duration upper bound",
-            floor_to_sampling_period(float(bounds[1]), run.period),
-            run.period,
-        ),
-    )
-    if fine_bounds[0] > fine_bounds[1]:
-        raise ValueError(
-            "Fine duration bounds must include a sample grid point allowing both ramps."
-        )
+    fine_bounds = run.fine_duration_bounds(bounds)
     ge = exp.targets[exp.ctx.resolve_ge_label(target)].frequency
     ef = exp.targets[exp.ctx.resolve_ef_label(target)].frequency
     resonator = reset_resonator_frequency_ghz
@@ -482,7 +390,7 @@ def calibrate_f0g1_drive(
     except _UnresolvedCalibration as exc:
         failed_stage, message = run.stage, str(exc)
 
-    figures = _sweep_figures(run.sweeps)
+    figures = _sweep_figures(run.sweeps, _SWEEP_GROUPS)
     if plot:
         for figure in figures.values():
             figure.show()
@@ -500,6 +408,63 @@ def calibrate_f0g1_drive(
         failed_stage,
         message,
     )
+
+
+def _join_sweeps(first: _Sweep, second: _Sweep) -> _Sweep:
+    """Combine a frequency sweep and its additional points in frequency order."""
+    x = np.r_[first.x, second.x]
+    order = np.argsort(x)
+    return _Sweep(
+        x[order],
+        np.concatenate((first.populations, second.populations))[order],
+        np.concatenate((first.standard_error, second.standard_error))[order],
+        first.axis,
+        drive_duration_ns=first.drive_duration_ns,
+    )
+
+
+def _gaussian(
+    x: NDArray[np.float64], baseline: float, height: float, center: float, width: float
+) -> NDArray[np.float64]:
+    """Evaluate a positive Gaussian peak above a constant background."""
+    return baseline + height * np.exp(-0.5 * ((x - center) / width) ** 2)
+
+
+def _gaussian_center(sweep: _Sweep, index: int) -> float:
+    """Fit an interior ef reset peak using the fine and additional populations."""
+    reference = sweep.x[index]
+    dx = (sweep.x - reference) * 1e3
+    y = sweep.populations[:, 0]
+    baseline = float(np.min(y))
+    span = float(np.ptp(dx))
+    minimum_width = float(np.min(np.diff(dx))) / 2
+    try:
+        params, covariance = curve_fit(
+            _gaussian,
+            dx,
+            y,
+            p0=(baseline, float(y[index] - baseline), 0, span / 8),
+            bounds=((0, 0, dx[0], minimum_width), (1, 1, dx[-1], span)),
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise _UnresolvedCalibration("ef_fine: Gaussian fit did not converge.") from exc
+    fitted_baseline, _, center, width = params
+    above_baseline = y - fitted_baseline > 2 * sweep.standard_error[:, 0]
+    if not np.any(above_baseline[:index]) or not np.any(above_baseline[index + 1 :]):
+        raise _UnresolvedCalibration("ef_fine: peak flanks are unresolved.")
+    main_spacing = float(np.median(np.diff(dx)))
+    if (
+        not dx[0] < center < dx[-1]
+        or abs(center) > main_spacing
+        or not minimum_width < width < span
+        or not np.isfinite(covariance[2, 2])
+    ):
+        raise _UnresolvedCalibration(
+            "ef_fine: fitted peak center or width is unresolved."
+        )
+    fine = np.linspace(dx[0], dx[-1], 201)
+    sweep.fit = (reference + fine * 1e-3, _gaussian(fine, *params))
+    return float(reference + center * 1e-3)
 
 
 def _calibrate_ef_tone(
@@ -551,35 +516,14 @@ def _load_or_create_reset_file(destination: Path, system_id: str) -> _ResetFile:
 def _save_reset_calibration(
     destination: Path, system_id: str, target: str, parameters: _ResetParameters
 ) -> None:
-    """Merge one qubit and publish the validated YAML with atomic replacement."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with _RESET_FILE_LOCK, ExitStack() as scope:
-        if os.name == "posix":
-            import fcntl
+    """Merge one qubit into the validated reset file."""
 
-            # Serialize read/merge/replace across processes without a lock file.
-            directory = os.open(destination.parent, os.O_RDONLY)
-            scope.callback(os.close, directory)
-            fcntl.flock(directory, fcntl.LOCK_EX)
+    def update() -> dict[str, object]:
         document = _load_or_create_reset_file(destination, system_id)
         document.data[target] = parameters
-        try:
-            mode = stat.S_IMODE(destination.stat().st_mode)
-        except FileNotFoundError:
-            mode = None
-        temporary = None
-        try:
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=destination.parent, delete=False
-            ) as stream:
-                temporary = Path(stream.name)
-                yaml.safe_dump(document.model_dump(), stream, sort_keys=False)
-            if mode is not None:
-                temporary.chmod(mode)
-            os.replace(temporary, destination)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        return document.model_dump()
+
+    _update_reset_file(destination, update)
 
 
 def calibrate_f0g1_reset(
@@ -767,7 +711,7 @@ def calibrate_f0g1_reset(
             _save_reset_calibration(destination, system_id, target, parameters)
             data.update(path=destination, reset_parameters=parameters.model_dump())
         data["ef_sweeps"] = run.sweeps
-        figures.update(_sweep_figures(run.sweeps))
+        figures.update(_sweep_figures(run.sweeps, _SWEEP_GROUPS))
 
     if plot:
         for figure in figures.values():

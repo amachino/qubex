@@ -34,7 +34,7 @@ from .f0g1_reset import (
     prepare_f0g1_pair_reset,
     prepare_f0g1_reset,
 )
-from .g0e1_reset import evaluate_g0e1_reset, prepare_g0e1_reset
+from .g0e1_reset import calibrate_g0e1_reset, evaluate_g0e1_reset, prepare_g0e1_reset
 from .gef_population_estimation import (
     GefPopulationCalibration,
     GefPopulationFit,
@@ -149,6 +149,7 @@ __all__ = [
     "calibrate_cr_pi_pulse",
     "calibrate_f0g1_drive",
     "calibrate_f0g1_reset",
+    "calibrate_g0e1_reset",
     "calibrate_gef_population",
     "calibrate_gf_hpi_pulse",
     "calibrate_gf_pi_pulse",

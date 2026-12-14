@@ -15,12 +15,13 @@ from qxpulse import Arbitrary, Waveform
 from qubex import contrib
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentConfiguration, InstrumentSpec
-from qubex.contrib.experiment._reset.f0g1 import calibration as module
-from qubex.contrib.experiment._reset.f0g1._calibration_analysis import (
-    _gaussian_center,
+from qubex.contrib.experiment._reset import calibration as acquisition
+from qubex.contrib.experiment._reset.calibration import (
     _Sweep,
     _UnresolvedCalibration,
 )
+from qubex.contrib.experiment._reset.f0g1 import calibration as module
+from qubex.contrib.experiment._reset.f0g1.calibration import _gaussian_center
 from qubex.contrib.experiment.f0g1_reset import (
     calibrate_f0g1_drive,
     calibrate_f0g1_reset,
@@ -157,7 +158,7 @@ def session(monkeypatch):
         pytest.fail("plot=False should not display a figure")
 
     exp.use_reset = use_reset
-    monkeypatch.setattr(module, "measure_gef_populations", measure)
+    monkeypatch.setattr(acquisition, "measure_gef_populations", measure)
     monkeypatch.setattr(go.Figure, "show", show)
     return SimpleNamespace(exp=exp, state=state, instruments=instruments, tone=tone)
 

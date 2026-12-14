@@ -27,6 +27,7 @@ from .pulses import (
     _ge_pi_pulse,
     _load_reset_parameters,
     _prepare_reset_target,
+    _validate_gef_carriers,
 )
 
 
@@ -112,14 +113,7 @@ def evaluate_g0e1_reset(
         plot=plot,
     )
     backend, ge, reset_label = _configured_reset_target(exp, target)
-    ef_label = exp.ctx.resolve_ef_label(target)
-    diagnostic_labels = {ef_label, exp.ctx.resolve_read_label(target)}
-    conflicts = diagnostic_labels.intersection(exp.ctx.frequency_overrides)
-    if conflicts:
-        raise ValueError(
-            f"Remove temporary frequency overrides for {', '.join(sorted(conflicts))} "
-            "before evaluating g0e1 reset."
-        )
+    ef_label = _validate_gef_carriers(exp, target)
     calibration = _evaluation_calibration(
         target, calibration, options.final_n_bootstrap
     )
