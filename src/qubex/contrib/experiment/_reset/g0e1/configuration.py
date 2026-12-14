@@ -6,6 +6,7 @@ import logging
 import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -13,7 +14,7 @@ from rich.prompt import Confirm
 
 from qubex.backend.backend_controller import BACKEND_KIND_QUEL1
 from qubex.backend.quel1 import Quel1BackendController
-from qubex.backend.quel1.quel1_backend_constants import LO_STEP_HZ
+from qubex.backend.quel1.quel1_backend_constants import AWG_SAFE_MAX_HZ, LO_STEP_HZ
 from qubex.experiment import Experiment
 from qubex.external_devices import ExternalDevicesController
 from qubex.pulse import set_sampling_period
@@ -22,13 +23,12 @@ from qubex.system.control_system import GenPort, PortType
 from qubex.system.experiment_system import ExperimentSystem
 from qubex.system.quel1.quel1_port_configurator import (
     QUEL1_BOX_TYPES,
+    ControlChannelConfig,
     ControlMixingConfig,
-    CrTargetConfig,
     MixingUtil,
     _collect_cr_targets,
 )
 from qubex.system.quel1.quel1_system_constants import (
-    AWG_MAX_HZ,
     CNCO_CENTER_CTRL_HZ,
     FNCO_MAX_HZ,
     NCO_STEP_HZ,
@@ -51,7 +51,7 @@ _MAX_IF_OFFSET_HZ = 800_000_000
 
 @dataclass(frozen=True)
 class G0E1PortConfiguration:
-    """Applied QuEL-1 reset layout and CR directions lost during configuration."""
+    """Applied QuEL-1 reset layout and the CR directions it cannot support."""
 
     box_id: str
     port_number: int | tuple[int, int]
@@ -71,7 +71,7 @@ def configure_g0e1_reset(
     confirm: bool = True,
 ) -> dict[str, G0E1PortConfiguration] | None:
     """
-    Configure a connected QuEL-1 experiment with dedicated g0e1 channels.
+    Configure a connected QuEL-1 experiment with a g0e1 channel on each selected port.
 
     Pass all qubits that should use g0e1 in this configuration. Use
     `restore_g0e1_configuration` to return to a standard layout in this session.
@@ -83,8 +83,10 @@ def configure_g0e1_reset(
         experiment boxes, including their readout, capture, and pump ports.
     targets : str or Collection[str]
         Active qubits to configure for g0e1. Each must have its own control
-        port with two or three channels. Two-channel ports use GE/EF and g0e1.
-        Three-channel ports use GE/EF, CR, and g0e1, in that order.
+        port with two or three channels. GE and EF share channel 0 when both
+        fit within the safe AWG band. On a three-channel port EF can move to
+        channel 1. The last channel carries g0e1. CR can share any channel
+        other than channel 0 when it fits along with the assigned tones.
     frequencies_ghz : Mapping[str, float] or None, optional
         Absolute RF center overrides. Other targets use the saved frequency
         or half the sum of the GE and resonator frequencies.
@@ -110,6 +112,9 @@ def configure_g0e1_reset(
     schedules. To resume g0e1 afterwards, reapply this configuration with the
     selected targets and exclusions, then prepare and register the reset pulses.
     Apply the configuration outside `exp.modified_frequencies()` scopes.
+    The AWG offset limit is ±200 MHz, including the full reserved g0e1 sweep.
+    When layouts cover the same number of CR directions, prefer directions
+    available in the standard configuration and then greater frequency margin.
 
     Examples
     --------
@@ -302,6 +307,12 @@ def _plan_layouts(
 ]:
     plans: dict[str, tuple[float, ControlMixingConfig]] = {}
     report: dict[str, G0E1PortConfiguration] = {}
+    selected = set(labels)
+    standard_cr = {
+        target.label
+        for target in system.cr_targets
+        if target.qubit in selected and target.is_available
+    }
     for label in labels:
         port = system.get_control_port(label)
         if system.get_box(port.box_id).type not in QUEL1_BOX_TYPES:
@@ -324,24 +335,26 @@ def _plan_layouts(
             if label in frequencies
             else _estimate_reset_frequency(system, label)
         )
-        cr = (
-            _collect_cr_targets(
+        cr = {
+            candidate["label"]: candidate["frequency"]
+            for candidate in _collect_cr_targets(
                 qubit=system.get_qubit(label),
                 get_spectator_qubits=system.get_spectator_qubits,
                 excluded_targets=system.targets_to_exclude,
             )
-            if port.n_channels == 3
-            else []
+        }
+        config = _plan_control_port(
+            system, label, frequency, sweep_half_width_hz, cr, standard_cr
         )
-        config = _plan_control_port(system, label, frequency, sweep_half_width_hz, cr)
         plans[label] = frequency, config
         channels = {
             index: tuple(settings["targets"])
             for index, settings in sorted(config["channels"].items())
         }
         unavailable = {target.label for target in previous_cr if target.qubit == label}
-        unavailable.update(target["label"] for target in cr)
-        unavailable.difference_update(channels[1])
+        unavailable.update(cr)
+        for assigned in channels.values():
+            unavailable.difference_update(assigned)
         report[label] = G0E1PortConfiguration(
             port.box_id, port.number, channels, frequency, tuple(sorted(unavailable))
         )
@@ -367,12 +380,33 @@ def _estimate_reset_frequency(system: ExperimentSystem, label: str) -> float:
     return (qubit.frequency + readout_frequency) / 2
 
 
+@dataclass(frozen=True)
+class _ChannelOption:
+    """One FNCO center and its margins for the required tones and CR directions."""
+
+    center: int
+    required_margin: float
+    cr_margins: dict[str, float]
+
+
+@dataclass(frozen=True)
+class _PortLayout:
+    """Selected oscillator settings and CR routing before building target bindings."""
+
+    lo: int | None
+    cnco: int
+    shared_ge_ef: bool
+    channels: tuple[_ChannelOption, ...]
+    cr_channels: dict[str, int]
+
+
 def _plan_control_port(
     system: ExperimentSystem,
     label: str,
     frequency_ghz: float,
     sweep_half_width_hz: float,
-    candidates: Sequence[CrTargetConfig],
+    cr_frequencies: Mapping[str, float],
+    standard_cr: set[str],
 ) -> ControlMixingConfig:
     """Fit GE, EF, g0e1, and the available CR directions on one control port."""
     qubit = system.get_qubit(label)
@@ -390,9 +424,10 @@ def _plan_control_port(
     grid = math.gcd(LO_STEP_HZ, NCO_STEP_HZ)
     first = math.floor((upper - _MAX_IF_OFFSET_HZ) / grid)
     last = math.ceil((lower + _MAX_IF_OFFSET_HZ) / grid)
-    best_score = (-1, -math.inf, -math.inf)
-    best: ControlMixingConfig | None = None
+    best_score: tuple[bool, int, int, float, float] | None = None
+    best: _PortLayout | None = None
     seen: set[tuple[int | None, int]] = set()
+    three_channels = port.n_channels == 3
     for index in range(first, last + 1):
         lo, cnco, coarse = MixingUtil.calc_lo_cnco(
             index * grid, CNCO_CENTER_CTRL_HZ, port.sideband
@@ -401,94 +436,130 @@ def _plan_control_port(
         if (lo, cnco) in seen or required_if_offset > _MAX_IF_OFFSET_HZ:
             continue
         seen.add((lo, cnco))
-        gate_band = _center_for_required_frequencies(coarse, ge_low, ge_high)
-        reset_band = _center_for_required_frequencies(coarse, reset_low, reset_high)
-        if gate_band is None or reset_band is None:
+        gate_options = _channel_options(coarse, (ge_low, ge_high), {})
+        shared_ge_ef = bool(gate_options)
+        if not shared_ge_ef:
+            if not three_channels or (best is not None and best.shared_ge_ef):
+                continue
+            gate_options = _channel_options(coarse, (ge, ge), {})
+        if not gate_options:
             continue
-        gate_center, gate_margin = gate_band
-        reset_center, reset_margin = reset_band
-        cr_center, cr_labels, cr_margin = _center_for_cr(coarse, candidates)
-        margins = (gate_margin, reset_margin, cr_margin)
-        cr_if_offset = max(
-            (
-                abs(cr["frequency"] - coarse)
-                for cr in candidates
-                if cr["label"] in cr_labels
-            ),
-            default=0.0,
-        )
-        if_margin = _MAX_IF_OFFSET_HZ - max(required_if_offset, cr_if_offset)
-        score = (len(cr_labels), min(if_margin, *margins), sum(margins))
-        if score <= best_score:
-            continue
-        best_score = score
-        gate_fnco, _ = MixingUtil.calc_fnco(gate_center, port.sideband, lo, cnco)
-        reset_fnco, _ = MixingUtil.calc_fnco(reset_center, port.sideband, lo, cnco)
-        best = {
-            "lo": lo,
-            "cnco": cnco,
-            "channels": {
-                0: {"fnco": gate_fnco, "targets": [label, f"{label}-ef"]},
-                port.n_channels - 1: {"fnco": reset_fnco, "targets": [f"{label}-g0e1"]},
-            },
+        gate = max(gate_options, key=lambda option: option.required_margin)
+        eligible_cr = {
+            cr: frequency
+            for cr, frequency in cr_frequencies.items()
+            if abs(frequency - coarse) <= _MAX_IF_OFFSET_HZ
         }
-        if port.n_channels == 3:
-            cr_fnco, _ = MixingUtil.calc_fnco(cr_center, port.sideband, lo, cnco)
-            best["channels"][1] = {
-                "fnco": cr_fnco,
-                "targets": [f"{label}-CR", *cr_labels] if cr_labels else [],
-            }
+        reset_options = _channel_options(coarse, (reset_low, reset_high), eligible_cr)
+        if three_channels:
+            middle_band = None if shared_ge_ef else (ef, ef)
+            middle_options = _channel_options(coarse, middle_band, eligible_cr)
+            other_channels = product(middle_options, reset_options)
+        else:
+            other_channels = product(reset_options)
+
+        for others in other_channels:
+            cr_routes = _assign_cr(others)
+            required_margins = (
+                gate.required_margin,
+                *(c.required_margin for c in others),
+            )
+            if_margin = _MAX_IF_OFFSET_HZ - max(
+                required_if_offset,
+                max((abs(eligible_cr[cr] - coarse) for cr in cr_routes), default=0.0),
+            )
+            minimum_margin = min(
+                if_margin,
+                *required_margins,
+                *(margin for _, margin in cr_routes.values()),
+            )
+            score = (
+                shared_ge_ef,
+                len(cr_routes),
+                len(standard_cr.intersection(cr_routes)),
+                minimum_margin,
+                sum(required_margins),
+            )
+            if best_score is not None and score <= best_score:
+                continue
+            best_score = score
+            best = _PortLayout(
+                lo=lo,
+                cnco=cnco,
+                shared_ge_ef=shared_ge_ef,
+                channels=(gate, *others),
+                cr_channels={cr: channel for cr, (channel, _) in cr_routes.items()},
+            )
+
     if best is None:
+        if not three_channels:
+            raise ValueError(
+                f"{label} ({port.box_id}:{port.number}): GE and EF must share channel 0 "
+                "within the safe AWG band while leaving channel 1 for the g0e1 sweep."
+            )
         raise ValueError(
             f"{label} ({port.box_id}:{port.number}): GE, EF and the g0e1 sweep "
             f"[{reset_low / 1e9:g}, {reset_high / 1e9:g}] GHz do not fit the QuEL-1 bandwidth."
         )
-    return best
+    return _build_control_config(label, port, best)
 
 
-def _center_for_required_frequencies(
-    coarse: int, lower: float, upper: float
-) -> tuple[int, float] | None:
-    """Choose the quantized RF center with the greatest AWG margin."""
-    first = math.ceil(max(-FNCO_MAX_HZ, upper - AWG_MAX_HZ - coarse) / NCO_STEP_HZ)
-    last = math.floor(min(FNCO_MAX_HZ, lower + AWG_MAX_HZ - coarse) / NCO_STEP_HZ)
-    if first > last:
-        return None
-    ideal = round(((lower + upper) / 2 - coarse) / NCO_STEP_HZ)
-    center = coarse + min(max(ideal, first), last) * NCO_STEP_HZ
-    margin = AWG_MAX_HZ - max(abs(lower - center), abs(upper - center))
-    return (center, margin) if margin > 0 else None
-
-
-def _center_for_cr(
-    coarse: int, candidates: Sequence[CrTargetConfig]
-) -> tuple[int, list[str], float]:
-    """Cover the most CR directions, then prefer greater AWG margin."""
-    eligible = [
-        c for c in candidates if abs(c["frequency"] - coarse) <= _MAX_IF_OFFSET_HZ
-    ]
-    if not eligible:
-        return coarse, [], float(AWG_MAX_HZ)
-    best_center, best_labels, best_margin = coarse, [], float(AWG_MAX_HZ)
-    best_score = (0, -math.inf, -math.inf)
-    for index in range(-FNCO_MAX_HZ // NCO_STEP_HZ, FNCO_MAX_HZ // NCO_STEP_HZ + 1):
-        center = coarse + index * NCO_STEP_HZ
-        covered = [c for c in eligible if abs(c["frequency"] - center) < AWG_MAX_HZ]
-        if not covered:
-            continue
-        margin = AWG_MAX_HZ - max(abs(c["frequency"] - center) for c in covered)
-        if_margin = _MAX_IF_OFFSET_HZ - max(
-            abs(c["frequency"] - coarse) for c in covered
+def _channel_options(
+    coarse: int, required_band: tuple[float, float] | None, cr: Mapping[str, float]
+) -> list[_ChannelOption]:
+    """List FNCO centers that cover the required tones and any eligible CR targets."""
+    options = []
+    for offset in range(-FNCO_MAX_HZ, FNCO_MAX_HZ + 1, NCO_STEP_HZ):
+        center = coarse + offset
+        required_margin = AWG_SAFE_MAX_HZ - max(
+            (abs(frequency - center) for frequency in required_band or ()), default=0.0
         )
-        score = (len(covered), min(margin, if_margin), margin)
-        if score > best_score:
-            best_score = score
-            best_center, best_labels, best_margin = (
-                center,
-                [c["label"] for c in covered],
-                margin,
+        if required_margin < 0:
+            continue
+        cr_margins = {
+            label: AWG_SAFE_MAX_HZ - abs(frequency - center)
+            for label, frequency in cr.items()
+            if abs(frequency - center) <= AWG_SAFE_MAX_HZ
+        }
+        if required_band is not None or cr_margins or offset == 0:
+            options.append(_ChannelOption(center, required_margin, cr_margins))
+    return options
+
+
+def _assign_cr(channels: Sequence[_ChannelOption]) -> dict[str, tuple[int, float]]:
+    """Place each CR direction once, preferring more margin then the lower channel."""
+    routes: dict[str, tuple[int, float]] = {}
+    for number, channel in enumerate(channels, start=1):
+        for label, margin in channel.cr_margins.items():
+            if label not in routes or margin > routes[label][1]:
+                routes[label] = (number, margin)
+    return routes
+
+
+def _build_control_config(
+    label: str, port: GenPort, layout: _PortLayout
+) -> ControlMixingConfig:
+    """Build the final bindings and use zero FNCO for channels without targets."""
+    targets: list[list[str]] = [[] for _ in layout.channels]
+    targets[0].append(label)
+    targets[0 if layout.shared_ge_ef else 1].append(f"{label}-ef")
+    targets[-1].append(f"{label}-g0e1")
+    if layout.cr_channels:
+        targets[min(layout.cr_channels.values())].append(f"{label}-CR")
+        for cr, channel in sorted(layout.cr_channels.items()):
+            targets[channel].append(cr)
+
+    channels: dict[int, ControlChannelConfig] = {}
+    for number, (option, labels) in enumerate(
+        zip(layout.channels, targets, strict=True)
+    ):
+        fnco = 0
+        if labels:
+            fnco, _ = MixingUtil.calc_fnco(
+                option.center, port.sideband, layout.lo, layout.cnco
             )
-    return best_center, best_labels, best_margin
+        channels[number] = {"fnco": fnco, "targets": labels}
+    return {"lo": layout.lo, "cnco": layout.cnco, "channels": channels}
 
 
 def _install_reset_layouts(

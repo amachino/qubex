@@ -212,6 +212,7 @@ def _final_population_figure(
     prepared_states: tuple[str, ...],
 ) -> go.Figure:
     """Show the final populations and standard errors by initial state."""
+    color_max = 0.05
     values = populations.T
     text = [
         [
@@ -230,8 +231,11 @@ def _final_population_figure(
             hovertemplate="Initial %{x}<br>Final %{y}<br>%{text}<extra></extra>",
             colorscale="Blues",
             zmin=0,
-            zmax=1,
-            colorbar={"title": "Population", "tickformat": ".0%"},
+            zmax=color_max,
+            colorbar={
+                "title": f"Population<br>(saturated ≥ {color_max:.0%})",
+                "tickformat": ".0%",
+            },
         )
     )
     figure.update_xaxes(title_text="Initial state")

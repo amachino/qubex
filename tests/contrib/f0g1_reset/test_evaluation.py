@@ -201,6 +201,7 @@ def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(
     assert traces[0]["y"][0] == pytest.approx(result.data["populations"][0, 0, 0])
     assert traces[0]["error_y"]["array"][-1] == pytest.approx(0.03)
     [heatmap] = result.get_figure("final_populations").to_dict()["data"]
+    assert (heatmap["zmin"], heatmap["zmax"]) == (0, 0.05)
     assert tuple(heatmap["x"]) == tuple(heatmap["y"]) == ("g", "e", "f")
     np.testing.assert_allclose(
         heatmap["z"], np.asarray(result.data["final_populations"]).T

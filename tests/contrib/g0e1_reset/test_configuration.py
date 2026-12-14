@@ -39,6 +39,13 @@ def _write_yaml(path: Path, document: dict) -> None:
         yaml.safe_dump(document, stream)
 
 
+def _set_frequencies(exp: Experiment, name: str, **frequencies: float) -> None:
+    path = exp.config_loader.params_path / f"{name}.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["data"].update(frequencies)
+    _write_yaml(path, document)
+
+
 @pytest.fixture
 def experiment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Experiment:
     """Build a session with three-channel mixer ports and direct-output ports."""
@@ -147,7 +154,7 @@ def test_three_channel_configuration_replaces_driver_bindings(experiment, monkey
     assert experiment.targets["Q00-ef"].channel.number == 0
     assert experiment.targets["Q00-Q01"].channel.number == 1
     reset = experiment.targets["Q00-g0e1"]
-    assert abs(reset.frequency - reset.fine_frequency) + 0.06 <= 0.25
+    assert abs(reset.frequency - reset.fine_frequency) + 0.06 <= 0.2
     schedule = PulseSchedule()
     schedule.add(
         reset.label,
@@ -187,6 +194,90 @@ def test_two_channel_configuration_reports_and_removes_old_cr(
     with pytest.raises(ValueError, match="Q04-CR"):
         experiment.backend_controller.get_resource_map(["Q04-CR"])
     assert experiment.targets["Q04-g0e1"].channel.port.lo_freq is None
+
+
+def test_two_channel_configuration_retains_cr_on_reset_channel(experiment, monkeypatch):
+    """A two-channel port can share its reset channel with a viable CR direction."""
+    _hardware(experiment, monkeypatch)
+    _set_frequencies(experiment, "control_frequency", Q05=5.35)
+
+    report = configure_g0e1_reset(experiment, "Q04", confirm=False)
+
+    assert report is not None
+    assert report["Q04"].channels[0] == ("Q04", "Q04-ef")
+    assert report["Q04"].channels[1] == ("Q04-g0e1", "Q04-CR", "Q04-Q05")
+    assert "Q04-Q05" not in report["Q04"].unavailable_cr
+    routes = experiment.backend_controller.get_resource_map(["Q04-g0e1", "Q04-Q05"])
+    assert {
+        label: [entry["channel_number"] for entry in entries]
+        for label, entries in routes.items()
+    } == {"Q04-g0e1": [1], "Q04-Q05": [1]}
+
+
+def test_three_channel_configuration_retains_cr_on_both_channels(
+    experiment, monkeypatch
+):
+    """CR directions on separate frequency bands are jointly retained without duplicates."""
+    _hardware(experiment, monkeypatch)
+    _set_frequencies(experiment, "control_frequency", Q01=8.4, Q02=8.98)
+
+    report = configure_g0e1_reset(experiment, "Q00", confirm=False)
+
+    assert report is not None
+    assert report["Q00"].channels == {
+        0: ("Q00", "Q00-ef"),
+        1: ("Q00-CR", "Q00-Q01"),
+        2: ("Q00-g0e1", "Q00-Q02"),
+    }
+    assert not {"Q00-Q01", "Q00-Q02"}.intersection(report["Q00"].unavailable_cr)
+    routes = experiment.backend_controller.get_resource_map(["Q00-Q01", "Q00-Q02"])
+    assert [entry["channel_number"] for entry in routes["Q00-Q01"]] == [1]
+    assert [entry["channel_number"] for entry in routes["Q00-Q02"]] == [2]
+
+
+def test_unused_channel_keeps_zero_fnco_when_cr_is_on_reset_channel(
+    experiment, monkeypatch
+):
+    """An overlapping CR candidate leaves the unused middle channel at zero FNCO."""
+    _hardware(experiment, monkeypatch)
+    _set_frequencies(experiment, "control_frequency", Q01=6.75)
+
+    report = configure_g0e1_reset(
+        experiment, "Q00", frequencies_ghz={"Q00": 6.75}, confirm=False
+    )
+
+    assert report is not None
+    assert report["Q00"].channels[1] == ()
+    routes = experiment.backend_controller.get_resource_map(["Q00-Q01"])
+    assert [entry["channel_number"] for entry in routes["Q00-Q01"]] == [2]
+    port = experiment.experiment_system.get_control_port("Q00")
+    assert port.channels[1].fnco_freq == 0
+
+
+def test_cr_selection_prefers_a_standard_direction_when_only_one_fits(
+    experiment, monkeypatch
+):
+    """An equally sized CR set keeps the direction available in standard mode."""
+    _hardware(experiment, monkeypatch)
+    _set_frequencies(experiment, "control_frequency", Q05=5.0, Q06=5.56)
+    experiment.configure(confirm=False)
+    assert experiment.targets["Q04-Q06"].is_available
+    assert not experiment.targets["Q04-Q05"].is_available
+
+    configure = partial(
+        configure_g0e1_reset,
+        experiment,
+        "Q04",
+        frequencies_ghz={"Q04": 5.25},
+        confirm=False,
+    )
+    preferred = configure()
+    alternative = configure(exclude="Q04-Q06")
+
+    assert preferred is not None
+    assert alternative is not None
+    assert preferred["Q04"].channels[1] == ("Q04-g0e1", "Q04-CR", "Q04-Q06")
+    assert alternative["Q04"].channels[1] == ("Q04-g0e1", "Q04-CR", "Q04-Q05")
 
 
 def test_one_channel_rejects_plan_before_any_push(experiment, monkeypatch):
@@ -481,38 +572,42 @@ def test_configuration_checks_mixer_readback(experiment, monkeypatch, field, val
         configure_g0e1_reset(experiment, "Q00", confirm=False)
 
 
-def test_ge_and_ef_reject_exact_awg_band_edge(experiment, monkeypatch):
-    """The planner excludes the AWG edge that the target registry marks unavailable."""
+def test_two_channel_configuration_rejects_ge_ef_gap_outside_safe_band(
+    experiment, monkeypatch
+):
+    """Two-channel ports reject a GE/EF gap that cannot fit the safe AWG band."""
     push = _hardware(experiment, monkeypatch)
-    params = experiment.config_loader.params_path
-    for name, frequency in (
-        ("control_frequency", 7.75),
-        ("control_frequency_ef", 7.25),
-    ):
-        path = params / f"{name}.yaml"
-        document = yaml.safe_load(path.read_text())
-        document["data"]["Q00"] = frequency
-        _write_yaml(path, document)
+    before = experiment.experiment_system
+    _set_frequencies(experiment, "control_frequency_ef", Q04=4.1)
 
-    with pytest.raises(ValueError, match=r"Q00.*bandwidth"):
+    with pytest.raises(ValueError, match=r"Q04.*GE.*EF.*share"):
         configure_g0e1_reset(
-            experiment, "Q00", frequencies_ghz={"Q00": 8.7}, confirm=False
+            experiment, "Q04", frequencies_ghz={"Q04": 5.25}, confirm=False
         )
+    assert experiment.experiment_system is before
     push.assert_not_called()
 
 
-def test_ge_and_ef_can_use_the_full_awg_band(experiment, monkeypatch):
-    """A 450 MHz GE/EF gap fits on one channel with the common 250 MHz limit."""
+def test_three_channel_configuration_splits_ge_ef_and_retains_cr(
+    experiment, monkeypatch
+):
+    """EF moves to channel 1 with an eligible CR when GE/EF cannot share channel 0."""
     _hardware(experiment, monkeypatch)
-    path = experiment.config_loader.params_path / "control_frequency_ef.yaml"
-    document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert isinstance(document, dict)
-    document["data"]["Q00"] = 7.35
-    _write_yaml(path, document)
-    configure_g0e1_reset(experiment, "Q00", frequencies_ghz={"Q00": 8.8}, confirm=False)
-    ge, ef = (experiment.targets[label] for label in ("Q00", "Q00-ef"))
-    assert ge.channel is ef.channel
-    assert 0.2 < max(abs(t.frequency - t.fine_frequency) for t in (ge, ef)) <= 0.25
+    _set_frequencies(experiment, "control_frequency_ef", Q00=7.35)
+    _set_frequencies(experiment, "control_frequency", Q01=7.65)
+    report = configure_g0e1_reset(
+        experiment, "Q00", frequencies_ghz={"Q00": 8.8}, confirm=False
+    )
+
+    assert report is not None
+    assert report["Q00"].channels == {
+        0: ("Q00",),
+        1: ("Q00-ef", "Q00-CR", "Q00-Q01"),
+        2: ("Q00-g0e1",),
+    }
+    for label in ("Q00", "Q00-ef", "Q00-Q01"):
+        target = experiment.targets[label]
+        assert abs(target.frequency - target.fine_frequency) <= 0.2
 
 
 @pytest.mark.parametrize(("qubit", "center"), [("Q00", 8.96), ("Q04", 5.475)])
@@ -589,13 +684,17 @@ def _generated_rf_frequency(
 
 
 @pytest.mark.parametrize(
-    ("qubit", "center", "reset_channel"), [("Q00", 8.96, 2), ("Q04", 5.475, 1)]
+    ("qubit", "center", "reset_channel", "split_ef"),
+    [("Q00", 8.96, 2, False), ("Q00", 8.8, 2, True), ("Q04", 5.475, 1, False)],
+    ids=["three-channels-shared-ge-ef", "three-channels-split-ge-ef", "two-channels"],
 )
-def test_evaluation_builds_quel1_requests_with_shared_ge_ef_channel(
-    experiment, monkeypatch, save_reset_settings, qubit, center, reset_channel
+def test_evaluation_uses_configured_quel1_channels(
+    experiment, monkeypatch, save_reset_settings, qubit, center, reset_channel, split_ef
 ):
-    """Compile GEF analyzer shots while applying the saved g0e1 frequency in QuEL-1."""
+    """GEF analysis uses the configured GE, EF, and reset channels and carriers."""
     push = _hardware(experiment, monkeypatch)
+    if split_ef:
+        _set_frequencies(experiment, "control_frequency_ef", Q00=7.35)
     configure_g0e1_reset(
         experiment, qubit, frequencies_ghz={qubit: center}, confirm=False
     )
@@ -627,7 +726,7 @@ def test_evaluation_builds_quel1_requests_with_shared_ge_ef_channel(
             assert alias not in resources
         else:
             assert resources[qubit][0]["channel_number"] == 0
-            assert resources[f"{qubit}-ef"][0]["channel_number"] == 0
+            assert resources[f"{qubit}-ef"][0]["channel_number"] == int(split_ef)
             assert resources[alias][0]["channel_number"] == reset_channel
             assert resources[alias][0]["target"]["frequency"] == center
             assert _generated_rf_frequency(payload, alias, experiment) == pytest.approx(
@@ -748,6 +847,9 @@ def test_calibration_rejects_out_of_band_quel1_sweep_before_acquisition(
     configure_g0e1_reset(
         experiment, "Q00", frequencies_ghz={"Q00": 8.96}, confirm=False
     )
+    reset = experiment.targets["Q00-g0e1"]
+    outside_safe_band = reset.fine_frequency - 0.225
+    assert abs(outside_safe_band - reset.channel.coarse_frequency / 1e9) <= 0.8
     monkeypatch.setattr(
         experiment.pulse, "x180", lambda _: Rect(duration=10, amplitude=0.3)
     )
@@ -760,7 +862,7 @@ def test_calibration_rejects_out_of_band_quel1_sweep_before_acquisition(
             experiment,
             "Q00",
             path=path,
-            g0e1_coarse_offsets_ghz=[0, 0.01, 0.8],
+            g0e1_coarse_offsets_ghz=[outside_safe_band - reset.frequency, 0, 0.01],
             plot=False,
         )
 

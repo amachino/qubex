@@ -8,6 +8,7 @@ from pathlib import Path
 from qxpulse import PulseSchedule, Waveform
 
 from qubex.backend.quel1 import Quel1BackendController
+from qubex.backend.quel1.quel1_backend_constants import AWG_SAFE_MAX_HZ
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentSpec
 from qubex.contrib.experiment._reset.quel3 import (
@@ -22,7 +23,6 @@ from qubex.contrib.experiment._reset.waveforms import (
 from qubex.experiment import Experiment
 from qubex.experiment.experiment_exceptions import CalibrationMissingError
 from qubex.system import Target, TargetType
-from qubex.system.quel1.quel1_system_constants import AWG_MAX_HZ
 
 from .configuration import (
     _MAX_IF_OFFSET_HZ,
@@ -57,7 +57,7 @@ def prepare_g0e1_reset(
     Notes
     -----
     QuEL-1 keeps the configured g0e1 carrier and applies the calibrated offset
-    in the waveform after verifying the dedicated channel and oscillator settings.
+    in the waveform after verifying the channel assignment and oscillator settings.
     QuEL-3 registers the reset alias on the qubit's control port when needed.
     """
     backend, ge, reset_label = _configured_reset_target(exp, target)
@@ -146,7 +146,7 @@ def _calibrated_reset_tone(
     reset = exp.experiment_system.gen_targets.get(reset_label)
     if reset is None:
         raise ValueError(
-            f"No dedicated g0e1 channel for {reset_label!r}. Run configure_g0e1_reset first."
+            f"No configured g0e1 channel for {reset_label!r}. Run configure_g0e1_reset first."
         )
     _validate_quel1_carrier(reset, frequency_ghz)
     offset = frequency_ghz - reset.frequency
@@ -256,7 +256,7 @@ def _verify_quel1_targets(
         or reset.channel.number != port.n_channels - 1
     ):
         raise ValueError(
-            f"No dedicated g0e1 channel for {ge.qubit!r}. Run configure_g0e1_reset first."
+            f"No configured g0e1 channel for {ge.qubit!r}. Run configure_g0e1_reset first."
         )
     try:
         resources = backend.get_resource_map([ge.label, reset_label])
@@ -299,7 +299,7 @@ def _validate_quel1_carrier(target: Target, frequency_ghz: float) -> None:
     carrier_hz = _frequency_hz(frequency_ghz, target.label)
     channel = target.channel
     if (
-        abs(carrier_hz - channel.fine_frequency) >= AWG_MAX_HZ
+        abs(carrier_hz - channel.fine_frequency) > AWG_SAFE_MAX_HZ
         or abs(carrier_hz - channel.coarse_frequency) > _MAX_IF_OFFSET_HZ
     ):
         raise ValueError(

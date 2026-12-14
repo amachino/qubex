@@ -255,7 +255,7 @@ def calibrate_g0e1_reset(
     registered = system.gen_targets.get(reset_label)
     if registered is None and isinstance(backend, Quel1BackendController):
         raise ValueError(
-            f"No dedicated g0e1 channel for {target!r}. Run configure_g0e1_reset first."
+            f"No configured g0e1 channel for {target!r}. Run configure_g0e1_reset first."
         )
     seed = (
         registered.frequency

@@ -132,6 +132,7 @@ def test_evaluation_measures_two_preparations_and_f_population(
     matrix = result.get_figure("final_populations")
     [heatmap] = matrix.to_dict()["data"]
     assert heatmap["type"] == "heatmap"
+    assert (heatmap["zmin"], heatmap["zmax"]) == (0, 0.05)
     assert tuple(heatmap["x"]) == ("g", "e")
     assert tuple(heatmap["y"]) == ("g", "e", "f")
     np.testing.assert_allclose(heatmap["z"], np.asarray(data["final_populations"]).T)
