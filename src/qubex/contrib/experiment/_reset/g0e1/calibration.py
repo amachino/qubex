@@ -58,7 +58,7 @@ from .pulses import (
 )
 
 _G0E1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-50, 11, 6))
-_G0E1_FINE_OFFSETS = tuple(x / 1000 for x in range(-10, 11))
+_G0E1_FINE_OFFSETS = tuple(x / 1000 for x in range(-5, 6))
 _E_POPULATION = 1
 _SWEEP_GROUPS = {
     "g0e1_frequency": ("g0e1_coarse", "g0e1_fine"),
@@ -179,6 +179,7 @@ def calibrate_g0e1_reset(
         Time of each ramp and the post-drive wait in ns.
     g0e1_coarse_offsets_ghz, g0e1_fine_offsets_ghz : array_like, optional
         Offsets from the configured or estimated carrier and from the coarse peak.
+        Fine offsets default to ±5 MHz in 1 MHz steps.
     g0e1_coarse_duration_ns : float, optional
         Coarse pulse duration in ns, including both ramps.
     g0e1_fine_target_population, g0e1_fine_duration_bounds_ns : float, tuple, optional

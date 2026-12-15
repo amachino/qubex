@@ -410,13 +410,14 @@ class MeasurementService:
         if isinstance(sequence, PulseSchedule):
             body = sequence
         else:
+            sampling_period = self.ctx.measurement.sampling_period
             with PulseSchedule() as body:
                 for target, waveform in sequence.items():
                     body.add(
                         target,
                         waveform
                         if isinstance(waveform, Waveform)
-                        else Arbitrary(waveform),
+                        else Arbitrary(waveform, sampling_period=sampling_period),
                     )
         if not initial_states:
             return body

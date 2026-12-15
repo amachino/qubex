@@ -108,7 +108,7 @@ def test_calibration_saves_frequency_and_ten_decay_times(
             expected = (
                 5.6 + np.arange(-50, 11, 6) / 1000
                 if index == 0
-                else 5.592 + np.arange(-10, 11) / 1000
+                else 5.592 + np.arange(-5, 6) / 1000
             )
             samples = np.stack(
                 [
@@ -141,7 +141,7 @@ def test_calibration_saves_frequency_and_ten_decay_times(
 
     assert exp.policy == "required"
     exp.register_custom_target.assert_called_once()
-    assert [len(batch) for batch in batches] == [11, 21, decay_points]
+    assert [len(batch) for batch in batches] == [11, 11, decay_points]
     assert result.data["success"] is True
     assert result.data["tau_ge_ns"] == pytest.approx(tau)
     decay = result.data["sweeps"]["g0e1_decay"]

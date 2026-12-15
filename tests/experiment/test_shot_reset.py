@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import tunits.units as units
 from qxpulse import Arbitrary, Blank, PulseChannel, PulseSchedule, Waveform
@@ -449,6 +450,36 @@ def test_waveform_sweep_preserves_explicit_sampling_period_with_reset(
     assert shot.capture_schedule.channels["RQ00"][0].start_time == 6.0
 
 
+@pytest.mark.parametrize("entrypoint", ["measure", "prepare", "execute"])
+def test_reset_measure_uses_backend_sampling_period_for_iq_arrays(
+    experiment, reset_schedule, sync_sweep, monkeypatch, entrypoint
+):
+    """Sample raw IQ on the experiment backend's grid when prepending reset."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 0.4)
+    monkeypatch.setattr(
+        experiment.measurement_service.pulse,
+        "get_pulse_for_state",
+        lambda *_: Arbitrary([0.4], sampling_period=2.0),
+    )
+
+    waveforms = {"Q00": np.array([0.3], dtype=np.complex128)}
+    if entrypoint == "execute":
+        experiment.ctx.measurement.execute(
+            waveforms, shot_prefix=reset_schedule, final_measurement=True
+        )
+    else:
+        with experiment.use_reset("required"):
+            experiment.measure(
+                waveforms,
+                initial_states={"Q00": "e"} if entrypoint == "prepare" else None,
+            )
+
+    [shot] = sync_sweep.shots
+    expected = [0, 0, 0.4, 0.3, 0] if entrypoint == "prepare" else [0, 0, 0.3, 0]
+    assert shot.pulse_schedule.get_sampled_sequence("Q00") == pytest.approx(expected)
+
+
 def test_sequential_reset_keeps_unrelated_frequency_settings(
     experiment, reset_schedule, sync_sweep
 ):
@@ -604,6 +635,20 @@ def test_building_a_schedule_can_apply_the_current_reset_policy(
     assert prefixed.pulse_schedule.get_pulse_ranges(["Q00-ef"]) == {
         "Q00-ef": [range(1)]
     }
+
+
+def test_empty_shot_prefix_is_a_noop_for_readout_only_measurement(
+    experiment, monkeypatch
+):
+    """An empty prefix leaves a readout-only body on the backend sampling grid."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 0.4)
+    body = PulseSchedule(["Q00"])
+    shot = experiment.ctx.measurement.build_measurement_schedule(
+        body, shot_prefix=PulseSchedule(), final_measurement=True
+    )
+
+    assert shot.pulse_schedule.labels == ["Q00", "RQ00"]
+    assert shot.pulse_schedule.get_sampled_sequence("RQ00") == pytest.approx([0.1])
 
 
 @pytest.mark.parametrize("synchronous", [False, True])

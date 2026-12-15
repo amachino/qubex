@@ -38,6 +38,7 @@ def evaluate_g0e1_reset(
     *,
     path: Path | str | None = None,
     max_drive_duration_ns: float | None = None,
+    sweep_duration: bool = False,
     calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
     calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
@@ -49,7 +50,7 @@ def evaluate_g0e1_reset(
     plot: bool = True,
 ) -> Result:
     """
-    Evaluate a saved g0e1 reset from initial g and e states.
+    Evaluate a saved g0e1 reset from initial g and e states at the final duration.
 
     Parameters
     ----------
@@ -61,7 +62,10 @@ def evaluate_g0e1_reset(
     path : Path | str | None, optional
         Saved reset settings. Defaults to `.calibration/<system_id>/g0e1_reset.yaml`.
     max_drive_duration_ns : float | None, optional
-        Last drive duration on the sampling grid. Defaults to the saved drive duration.
+        Drive duration to evaluate on the sampling grid. Defaults to the saved
+        drive duration. With a sweep, this is its endpoint.
+    sweep_duration : bool, optional
+        Also measure zero and intermediate drive durations. Defaults to false.
     calibration : Mapping[str, GefPopulationCalibration] | None, optional
         Reusable GEF calibration keyed by qubit. When omitted, calibrate once.
         A reused calibration must include raw IQ shots when bootstrapping.
@@ -83,17 +87,18 @@ def evaluate_g0e1_reset(
     enable_tqdm : bool, optional
         Whether to show GEF acquisition progress.
     plot : bool, optional
-        Whether to display the population sweep and final population heatmap.
+        Whether to show the final population heatmap and any requested sweep.
 
     Returns
     -------
     Result
-        Population trajectories indexed by drive duration, prepared state (`g`, `e`),
-        and measured state (`g`, `e`, `f`). The state axes are recorded in
-        `prepared_state_order` and `state_order`. Includes endpoint standard
-        errors, residual excitation, reusable GEF calibration, and a figure with
-        a linear duration axis. At zero drive duration, the prepared state is
-        measured immediately.
+        Populations indexed by drive duration, prepared state (`g`, `e`), and
+        measured state (`g`, `e`, `f`). The duration axis contains only the
+        endpoint by default. The result includes endpoint standard errors,
+        residual excitation, and reusable GEF calibration. The primary figure
+        is the endpoint heatmap by default. A sweep makes the duration plot the
+        primary figure and includes a zero-duration measurement immediately
+        after state preparation.
         `get_figure("final_populations")` returns the endpoint heatmap.
         When requested, `data["off_reference"]` contains the drive-off populations
         and their standard errors, ordered by prepared state and measured state.
@@ -114,6 +119,7 @@ def evaluate_g0e1_reset(
         final_n_shots=final_n_shots,
         final_n_bootstrap=final_n_bootstrap,
         shot_interval=shot_interval,
+        sweep_duration=sweep_duration,
         measure_reference=measure_reference,
         enable_tqdm=enable_tqdm,
         plot=plot,
@@ -133,6 +139,7 @@ def evaluate_g0e1_reset(
         if max_drive_duration_ns is None
         else max_drive_duration_ns,
         period,
+        sweep_duration=options.sweep_duration,
     )
     pi = _ge_pi_pulse(exp, ge.label)
     word_length = measurement.constraint_profile.word_length_samples
@@ -154,7 +161,8 @@ def evaluate_g0e1_reset(
             word_length=word_length,
             drive_duration_ns=float(duration),
         )
-        for duration in durations[1:]
+        for duration in durations
+        if duration > 0
     ]
     ground = PulseSchedule(
         [PulseChannel(ge.label, sequence=PulseArray(sampling_period=period))]

@@ -1145,7 +1145,12 @@ class MeasurementExecutionService:
             plot = False
 
         if not isinstance(schedule, PulseSchedule):
-            schedule = PulseSchedule.from_waveforms(schedule)
+            schedule = PulseSchedule.from_waveforms(
+                schedule,
+                sampling_period=self.sampling_period
+                if shot_prefix is not None and shot_prefix.labels
+                else None,
+            )
 
         measurement_config = self.measurement_config_factory.create(
             n_shots=n_shots,

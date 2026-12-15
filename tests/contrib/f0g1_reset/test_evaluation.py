@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
+import plotly.graph_objects as go
 import pytest
 import yaml
 from qxpulse import Arbitrary, Waveform
@@ -148,7 +149,9 @@ def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(
     session, saved_reset
 ):
     """Acquire the zero point and doubled durations before the higher-precision endpoint."""
-    result = evaluate_f0g1_reset(session.exp, "Q064", path=saved_reset, plot=False)
+    result = evaluate_f0g1_reset(
+        session.exp, "Q064", path=saved_reset, sweep_duration=True, plot=False
+    )
 
     np.testing.assert_array_equal(
         result.data["drive_durations_ns"], [0, 32, 64, 128, 130]
@@ -191,6 +194,7 @@ def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(
     )
     figure = result.get_figure()
     traces = figure.to_dict()["data"]
+    assert all(trace["mode"] == "markers" for trace in traces)
     assert len(traces) == 9
     assert [
         axis.type
@@ -224,24 +228,19 @@ def test_evaluation_can_measure_a_matched_off_reference(session, saved_reset):
         plot=False,
     )
 
-    np.testing.assert_array_equal(result.data["drive_durations_ns"], [0, 32, 64])
-    (sweep, sweep_options), (final, final_options) = session.acquisitions
-    assert len(sweep) == 6
-    assert (
-        sweep_options["calibration"]["Q064"]
-        is final_options["calibration"]["Q064"]
-        is session.calibration["Q064"]
-    )
-    assert (sweep_options["n_shots"], final_options["n_shots"]) == (32, 96)
+    np.testing.assert_array_equal(result.data["drive_durations_ns"], [64])
+    [(final, final_options)] = session.acquisitions
+    assert final_options["calibration"]["Q064"] is session.calibration["Q064"]
+    assert final_options["n_shots"] == 96
     assert final_options["n_bootstrap"] == 10
     for state in "gef":
         off = final[f"{state}/off"]
-        assert off.duration == final[f"{state}/2"].duration
+        assert off.duration == final[f"{state}/0"].duration
         assert not any(off.get_pulse_ranges(["Q064-f0g1", "Q064-ef-reset"]).values())
     reference = result.data["off_reference"]
     assert isinstance(reference, dict)
     assert reference["bootstrap"] == {state: f"{state}/off" for state in "gef"}
-    assert result.data["final_bootstrap"] == {state: f"{state}/2" for state in "gef"}
+    assert result.data["final_bootstrap"] == {state: f"{state}/0" for state in "gef"}
 
 
 def test_evaluation_runs_the_gef_fit_with_reset_carriers(
@@ -249,6 +248,7 @@ def test_evaluation_runs_the_gef_fit_with_reset_carriers(
 ):
     """Real GEF analyzers preserve the reset carriers and fit synthetic IQ shots."""
     batches = []
+    shown = []
     rng = np.random.default_rng(81)
     iq = {
         state: center + 0.1 * (rng.normal(size=20) + 1j * rng.normal(size=20))
@@ -259,10 +259,10 @@ def test_evaluation_runs_the_gef_fit_with_reset_carriers(
         assert experiment.policy == "off"
         batches.append((len(schedules), n_shots))
         # Calibration states, followed by the S1/S4/S5 permutations for each prep.
-        states = ("ggefef", "gfeegffeg", "gfe" * 3)[len(batches) - 1]
+        states = ("ggefef", "gfe" * 3)[len(batches) - 1]
         assert len(schedules) == len(states)
         for schedule in schedules:
-            if len(batches) == 3:
+            if len(batches) == 2:
                 assert schedule.get_frequency("Q064-f0g1") == 1.645472
                 assert schedule.get_frequency("Q064-ef-reset") == 3.836944
             else:
@@ -273,18 +273,22 @@ def test_evaluation_runs_the_gef_fit_with_reset_carriers(
         reset_evaluation, "measure_gef_populations", gef.measure_gef_populations
     )
     monkeypatch.setattr(gef, "measure_single_shot_batch", measure)
+    monkeypatch.setattr(go.Figure, "show", lambda figure: shown.append(figure))
     result = evaluate_f0g1_reset(
         session.exp,
         "Q064",
         path=saved_reset,
-        max_drive_duration_ns=32,
         n_shots=20,
         calibration_n_shots=20,
         enable_tqdm=False,
-        plot=False,
     )
 
-    assert batches == [(6, 20), (9, 20), (9, 80)]
+    assert batches == [(6, 20), (9, 80)]
+    np.testing.assert_array_equal(result.data["drive_durations_ns"], [130])
+    assert result.data["populations"].shape == (1, 3, 3)
+    assert result.get_figure() is result.get_figure("final_populations")
+    assert result.get_figure().to_dict()["data"][0]["type"] == "heatmap"
+    assert shown == [result.get_figure()]
     np.testing.assert_allclose(
         result.data["final_populations"], np.tile([1.0, 0.0, 0.0], (3, 1)), atol=1e-6
     )

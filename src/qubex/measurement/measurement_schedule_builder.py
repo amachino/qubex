@@ -183,7 +183,7 @@ class MeasurementScheduleBuilder:
                 label for label in schedule.labels if self._targets[label].is_read
             ]
 
-        if shot_prefix is not None:
+        if shot_prefix is not None and shot_prefix.labels:
             schedule = self._prepend_shot_prefix(schedule, shot_prefix)
 
         if final_measurement:

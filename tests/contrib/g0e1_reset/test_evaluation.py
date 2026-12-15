@@ -70,6 +70,7 @@ def test_evaluation_measures_two_preparations_and_f_population(
         exp,
         "Q00",
         path=save_reset_settings("Q00"),
+        sweep_duration=True,
         n_shots=32,
         calibration_n_shots=32,
         final_n_bootstrap=4,
@@ -125,6 +126,7 @@ def test_evaluation_measures_two_preparations_and_f_population(
     )
     figure = result.get_figure()
     traces = figure.to_dict()["data"]
+    assert all(trace["mode"] == "markers" for trace in traces)
     assert len(traces) == 6
     assert [figure.layout.xaxis.type, figure.layout.xaxis2.type] == ["linear", "linear"]
     assert figure.layout.width == 600

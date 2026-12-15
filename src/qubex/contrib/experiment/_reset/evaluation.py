@@ -1,4 +1,4 @@
-"""Shared acquisition and results for single-qubit reset duration sweeps."""
+"""Shared acquisition and results for single-qubit reset evaluation."""
 
 from __future__ import annotations
 
@@ -38,13 +38,14 @@ _STATES = ("g", "e", "f")
 
 @dataclass(frozen=True)
 class _EvaluationOptions:
-    """Validated acquisition and display options for a reset sweep."""
+    """Validated acquisition and display options for reset evaluation."""
 
     n_shots: int
     calibration_n_shots: int | None
     final_n_shots: int
     final_n_bootstrap: int
     shot_interval: float
+    sweep_duration: bool
     measure_reference: bool
     enable_tqdm: bool
     plot: bool
@@ -59,6 +60,7 @@ def _resolve_evaluation_options(
     final_n_shots: int | None,
     final_n_bootstrap: int,
     shot_interval: float | None,
+    sweep_duration: bool,
     measure_reference: bool,
     enable_tqdm: bool,
     plot: bool,
@@ -82,6 +84,7 @@ def _resolve_evaluation_options(
     )
     interval = _resolve_shot_interval(exp, shot_interval)
     for name, value in (
+        ("sweep_duration", sweep_duration),
         ("measure_reference", measure_reference),
         ("enable_tqdm", enable_tqdm),
         ("plot", plot),
@@ -94,6 +97,7 @@ def _resolve_evaluation_options(
         final_n_shots=final_n_shots,
         final_n_bootstrap=final_n_bootstrap,
         shot_interval=interval,
+        sweep_duration=sweep_duration,
         measure_reference=measure_reference,
         enable_tqdm=enable_tqdm,
         plot=plot,
@@ -115,9 +119,9 @@ def _evaluation_calibration(
 
 
 def _drive_durations(
-    ramp: float, maximum: float, sampling_period: float
+    ramp: float, maximum: float, sampling_period: float, *, sweep_duration: bool
 ) -> NDArray[np.float64]:
-    """Double the minimum drive length and include the exact endpoint."""
+    """Return the endpoint, preceded by zero and doubled drive lengths for a sweep."""
     if isinstance(maximum, bool) or not isinstance(maximum, Real):
         raise TypeError("max_drive_duration_ns must be a real number.")
     samples = 2 * round(
@@ -134,10 +138,12 @@ def _drive_durations(
             "max_drive_duration_ns must cover two ramp_duration_ns intervals."
         )
 
-    durations = [0]
-    while samples < last:
-        durations.append(samples)
-        samples *= 2
+    durations = []
+    if sweep_duration:
+        durations.append(0)
+        while samples < last:
+            durations.append(samples)
+            samples *= 2
     durations.append(last)
     return np.asarray(durations, dtype=np.float64) * sampling_period
 
@@ -177,8 +183,8 @@ def _population_figure(
                     x=durations,
                     y=populations[:, row, column],
                     error_y={"type": "data", "array": error},
-                    mode="lines+markers",
-                    line={"color": fitting.COLORS[column]},
+                    mode="markers",
+                    marker={"color": fitting.COLORS[column]},
                     name=f"P_{state}",
                     legendgroup=state,
                     showlegend=row == 0,
@@ -264,13 +270,8 @@ def _evaluate_reset(
     calibration: Mapping[str, GefPopulationCalibration] | None,
     options: _EvaluationOptions,
 ) -> Result:
-    """Acquire a reset sweep and summarize the measured GEF populations."""
+    """Acquire the final reset populations and optional duration sweep."""
     prepared_states = tuple(preparations)
-    sweep_schedules = {f"{state}/0": prep for state, prep in preparations.items()}
-    for index, reset in enumerate(resets[:-1], start=1):
-        for state, prep in preparations.items():
-            sweep_schedules[f"{state}/{index}"] = _append_reset(prep, reset)
-
     last = len(durations) - 1
     endpoint = resets[-1]
     reference = _blank_reference(endpoint) if options.measure_reference else None
@@ -280,27 +281,41 @@ def _evaluate_reset(
         if reference is not None:
             final_schedules[f"{state}/off"] = _append_reset(prep, reference)
 
+    fits: dict[str, Mapping[str, GefPopulationFit]] = {}
     with exp.use_reset("off"):
-        sweep = measure_gef_populations(
-            exp,
-            targets=[target],
-            sequences=sweep_schedules,
-            calibration=calibration,
-            calibration_n_shots=options.calibration_n_shots,
-            n_shots=options.n_shots,
-            shot_interval=options.shot_interval,
-            n_bootstrap=0,
-            enable_tqdm=options.enable_tqdm,
-            progress_label=f"{reset_name} reset sweep",
-        )
-        gef_calibration = cast(
-            Mapping[str, GefPopulationCalibration], sweep.data["calibration"]
-        )
+        if options.sweep_duration:
+            sweep_schedules = {
+                f"{state}/0": prep for state, prep in preparations.items()
+            }
+            for index, reset in enumerate(resets[:-1], start=1):
+                for state, prep in preparations.items():
+                    sweep_schedules[f"{state}/{index}"] = _append_reset(prep, reset)
+            sweep = measure_gef_populations(
+                exp,
+                targets=[target],
+                sequences=sweep_schedules,
+                calibration=calibration,
+                calibration_n_shots=options.calibration_n_shots,
+                n_shots=options.n_shots,
+                shot_interval=options.shot_interval,
+                n_bootstrap=0,
+                enable_tqdm=options.enable_tqdm,
+                progress_label=f"{reset_name} reset sweep",
+            )
+            calibration = cast(
+                Mapping[str, GefPopulationCalibration], sweep.data["calibration"]
+            )
+            fits.update(
+                cast(Mapping[str, Mapping[str, GefPopulationFit]], sweep.data["fits"])
+            )
         final = measure_gef_populations(
             exp,
             targets=[target],
             sequences=final_schedules,
-            calibration=gef_calibration,
+            calibration=calibration,
+            calibration_n_shots=options.calibration_n_shots
+            if calibration is None
+            else None,
             n_shots=options.final_n_shots,
             shot_interval=options.shot_interval,
             n_bootstrap=options.final_n_bootstrap,
@@ -308,10 +323,7 @@ def _evaluate_reset(
             progress_label=f"{reset_name} reset endpoint",
         )
 
-    fits = {
-        **cast(Mapping[str, Mapping[str, GefPopulationFit]], sweep.data["fits"]),
-        **cast(Mapping[str, Mapping[str, GefPopulationFit]], final.data["fits"]),
-    }
+    fits.update(cast(Mapping[str, Mapping[str, GefPopulationFit]], final.data["fits"]))
     grid = [
         [fits[f"{state}/{index}"][target] for state in prepared_states]
         for index in range(last + 1)
@@ -323,14 +335,6 @@ def _evaluate_reset(
     )
     final_standard_error = standard_error[-1]
     final_covariance = np.stack([fit.population_covariance for fit in grid[-1]])
-    figure = _population_figure(
-        target,
-        durations,
-        populations,
-        final_standard_error,
-        reset_name=reset_name,
-        prepared_states=prepared_states,
-    )
     final_figure = _final_population_figure(
         target,
         durations[-1],
@@ -339,6 +343,16 @@ def _evaluate_reset(
         reset_name=reset_name,
         prepared_states=prepared_states,
     )
+    figure = final_figure
+    if options.sweep_duration:
+        figure = _population_figure(
+            target,
+            durations,
+            populations,
+            final_standard_error,
+            reset_name=reset_name,
+            prepared_states=prepared_states,
+        )
     data: dict[str, object] = {
         "target": target,
         "state_order": _STATES,
@@ -351,7 +365,7 @@ def _evaluate_reset(
         "final_excitation_standard_error": np.sqrt(
             np.maximum(0.0, final_covariance[:, 1:, 1:].sum(axis=(1, 2)))
         ),
-        "calibration": gef_calibration,
+        "calibration": final.data["calibration"],
         "reset_parameters": parameters,
         "measurement_options": {
             "n_shots": options.n_shots,
@@ -387,5 +401,6 @@ def _evaluate_reset(
         data["off_reference"] = off_reference
     if options.plot:
         figure.show()
-        final_figure.show()
+        if options.sweep_duration:
+            final_figure.show()
     return Result(data=data, figure=figure, figures={"final_populations": final_figure})

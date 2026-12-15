@@ -130,6 +130,8 @@ class PulseSchedule:
     def from_waveforms(
         cls,
         waveforms: Mapping[str, IQArray | Waveform],
+        *,
+        sampling_period: float | None = None,
     ) -> PulseSchedule:
         """
         Create a pulse schedule from waveforms.
@@ -139,6 +141,9 @@ class PulseSchedule:
         waveforms : Mapping[str, IQArray | Waveform]
             The sampled waveforms or waveform objects for each channel.
             All channels must share a sample count and sampling period.
+        sampling_period : float | None, optional
+            Sampling period in ns for raw IQ arrays. Waveform objects retain their
+            own period. Defaults to the current global period for arrays.
 
         Returns
         -------
@@ -148,7 +153,7 @@ class PulseSchedule:
         pulses = {
             label: Arbitrary(waveform.values, sampling_period=waveform.sampling_period)
             if isinstance(waveform, Waveform)
-            else Arbitrary(waveform)
+            else Arbitrary(waveform, sampling_period=sampling_period)
             for label, waveform in waveforms.items()
         }
 
@@ -332,7 +337,6 @@ class PulseSchedule:
                     new_sequence,
                 )
                 new_channel = new_sched._channels[label]
-                new_channel.sequence._sampling_period = new_sequence.sampling_period
                 new_channel.frequency = channel.frequency
                 new_channel.target = channel.target
                 new_channel.frame = channel.frame
@@ -1078,9 +1082,9 @@ def parallel_reset_schedules(resets: Collection[PulseSchedule]) -> PulseSchedule
         for label, source in reset._channels.items():
             if label in result._channels:
                 raise ValueError(f"Parallel reset blocks share channel {label!r}.")
-            channel = _merge_channel_metadata(label, source, None)
-            channel.sequence._sampling_period = period
-            result._channels[label] = channel
+            result._channels[label] = _merge_channel_metadata(
+                label, source, None, period
+            )
             if block_duration < duration:
                 result.add(
                     label,
@@ -1142,9 +1146,9 @@ def prepend_reset(body: PulseSchedule, *, reset: PulseSchedule) -> PulseSchedule
         ):
             raise ValueError(f"Channel {label!r} has a nonzero reset frame shift.")
 
-        channel = _merge_channel_metadata(label, body_channel, reset_channel)
-        channel.sequence._sampling_period = period
-        result._channels[label] = channel
+        result._channels[label] = _merge_channel_metadata(
+            label, body_channel, reset_channel, period
+        )
         for source, duration in (
             (reset_channel, reset_duration),
             (body_channel, body_duration),
@@ -1200,10 +1204,13 @@ def _aligned_block_duration(block: PulseSchedule, name: str, period: float) -> f
 
 
 def _merge_channel_metadata(
-    label: str, body: PulseChannel | None, reset: PulseChannel | None
+    label: str,
+    body: PulseChannel | None,
+    reset: PulseChannel | None,
+    sampling_period: float,
 ) -> PulseChannel:
-    """Merge metadata for one output channel."""
-    channel = PulseChannel(label)
+    """Create an empty channel on the shared grid with merged metadata."""
+    channel = PulseChannel(label, sequence=PulseArray(sampling_period=sampling_period))
     for field_name in ("frequency", "target", "frame"):
         body_value = getattr(body, field_name, None)
         reset_value = getattr(reset, field_name, None)

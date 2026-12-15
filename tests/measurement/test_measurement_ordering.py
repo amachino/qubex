@@ -462,6 +462,7 @@ def test_backend_adapter_keeps_target_merge_order(monkeypatch) -> None:
         MethodType(_sampled_sequences, adapter),
         raising=False,
     )
+    monkeypatch.setattr(adapter, "_resolve_interval_ns", lambda **kwargs: 128)
 
     config = MeasurementConfig(
         n_shots=1,

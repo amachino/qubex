@@ -34,6 +34,7 @@ def evaluate_f0g1_reset(
     *,
     path: Path | str | None = None,
     max_drive_duration_ns: float | None = None,
+    sweep_duration: bool = False,
     calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
     calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
@@ -45,7 +46,7 @@ def evaluate_f0g1_reset(
     plot: bool = True,
 ) -> Result:
     """
-    Evaluate a saved f0g1 reset from each of the GEF preparation states.
+    Evaluate a saved f0g1 reset from each GEF preparation at the final duration.
 
     Parameters
     ----------
@@ -56,7 +57,10 @@ def evaluate_f0g1_reset(
     path : Path | str | None, optional
         Saved reset settings. Defaults to `.calibration/<system_id>/f0g1_reset.yaml`.
     max_drive_duration_ns : float | None, optional
-        Last drive duration on the sampling grid. Defaults to the saved drive duration.
+        Drive duration to evaluate on the sampling grid. Defaults to the saved
+        drive duration. With a sweep, this is its endpoint.
+    sweep_duration : bool, optional
+        Also measure zero and intermediate drive durations. Defaults to false.
     calibration : Mapping[str, GefPopulationCalibration] | None, optional
         Reusable GEF calibration keyed by qubit. When omitted, calibrate once.
         A reused calibration must include raw IQ shots when bootstrapping.
@@ -77,17 +81,18 @@ def evaluate_f0g1_reset(
     enable_tqdm : bool, optional
         Whether to show GEF acquisition progress.
     plot : bool, optional
-        Whether to display the population sweep and final population heatmap.
+        Whether to show the final population heatmap and any requested sweep.
 
     Returns
     -------
     Result
-        Population trajectories indexed by duration, prepared state, and measured
-        state, with both state axes ordered g/e/f. Endpoint population and
-        residual-excitation summaries include analytic standard errors. The
-        result also holds the saved YAML parameters, reusable GEF calibration,
-        requested controls, and a figure with a linear duration axis including
-        the dwell-free zero point.
+        Populations indexed by duration, prepared state, and measured state,
+        with both state axes ordered g/e/f. The duration axis contains only the
+        endpoint by default. The result includes endpoint standard errors,
+        residual excitation, reset parameters, and reusable GEF calibration.
+        The primary figure is the endpoint heatmap by default. A sweep makes
+        the duration plot the primary figure and includes a zero-duration
+        measurement immediately after state preparation.
         `get_figure("final_populations")` returns the endpoint heatmap.
         When requested, `data["off_reference"]` contains the drive-off populations
         and their standard errors, ordered by prepared state and measured state.
@@ -109,6 +114,7 @@ def evaluate_f0g1_reset(
         final_n_shots=final_n_shots,
         final_n_bootstrap=final_n_bootstrap,
         shot_interval=shot_interval,
+        sweep_duration=sweep_duration,
         measure_reference=measure_reference,
         enable_tqdm=enable_tqdm,
         plot=plot,
@@ -128,13 +134,15 @@ def evaluate_f0g1_reset(
         if max_drive_duration_ns is None
         else max_drive_duration_ns,
         sampling_period,
+        sweep_duration=options.sweep_duration,
     )
     preparations = _preparations(exp, target)
     resets = [
         _build_reset_schedule(
             target, parameters, sampling_period, drive_duration_ns=float(duration)
         )
-        for duration in durations[1:]
+        for duration in durations
+        if duration > 0
     ]
 
     _prepare_reset_targets(exp, backend, target, resets[-1].get_frequencies())

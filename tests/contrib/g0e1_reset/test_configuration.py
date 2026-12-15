@@ -709,7 +709,7 @@ def test_evaluation_uses_configured_quel1_channels(
     alias = f"{qubit}-g0e1"
     frequency = center + 0.01
     shot_counts = []
-    states = "ggefef" + "gfeegf" * 2 + "gfe" * 2
+    states = "ggefef" + "gfe" * 2
     rng = np.random.default_rng(44)
     iq = {
         state: iq_center + 0.1 * (rng.normal(size=16) + 1j * rng.normal(size=16))
@@ -722,7 +722,7 @@ def test_evaluation_uses_configured_quel1_channels(
         index = len(shot_counts)
         shot_counts.append(payload.repeats)
         resources = payload.resource_map
-        if index < 12:
+        if index < 6:
             assert alias not in resources
         else:
             assert resources[qubit][0]["channel_number"] == 0
@@ -750,8 +750,10 @@ def test_evaluation_uses_configured_quel1_channels(
             plot=False,
         )
 
-    assert shot_counts == [16] * 18 + [64] * 6
-    np.testing.assert_array_equal(result.data["drive_durations_ns"], [0, 8, 12])
+    assert shot_counts == [16] * 6 + [64] * 6
+    np.testing.assert_array_equal(result.data["drive_durations_ns"], [12])
+    assert result.data["populations"].shape == (1, 2, 3)
+    assert result.get_figure().to_dict()["data"][0]["type"] == "heatmap"
     np.testing.assert_allclose(
         result.data["final_populations"], [[1, 0, 0]] * 2, atol=1e-6
     )
