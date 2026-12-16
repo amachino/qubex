@@ -3275,7 +3275,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "qctrl-visualizer", specifier = ">=8.0" },
     { name = "qubex", extras = ["quel1", "quel3"], marker = "extra == 'backend'" },
-    { name = "quelware-client", marker = "extra == 'quel3'", specifier = ">=0.8.0" },
+    { name = "quelware-client", marker = "extra == 'quel3'", specifier = ">=0.9.0" },
     { name = "quelware-core", marker = "extra == 'quel3'", specifier = ">=0.10.0" },
     { name = "qxcore", editable = "packages/qxcore" },
     { name = "qxdriver-quel1", marker = "extra == 'quel1'", editable = "packages/qxdriver-quel1" },
@@ -3342,7 +3342,7 @@ wheels = [
 
 [[package]]
 name = "quelware-client"
-version = "0.8.0"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "betterproto2" },
@@ -3350,9 +3350,9 @@ dependencies = [
     { name = "quelware-core" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bd/92/cf4a24aeb39b59ad495246c6037642838cd0c3e3cbccc826995cdf15f340/quelware_client-0.8.0.tar.gz", hash = "sha256:69119235cd883894f019c018d3b2d191368d25a2638cc5ccf6439fc710388d2e", size = 83576, upload-time = "2026-11-20T02:22:08.908Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/05/d8/f217d35f63f46cb5bc11bd19044f43df5eb92fad676eb0fc17686d9b7ff3/quelware_client-0.9.0.tar.gz", hash = "sha256:d41d41a8ae7a11870debd34e7cfc8f11809595f94b28597819434f43fb5cf2c1", size = 86473, upload-time = "2026-12-16T09:07:43.111Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4b/ce/50b39464358e41427b1fd37404fffe25b7656be9b1a824ba40e0c477b242/quelware_client-0.8.0-py3-none-any.whl", hash = "sha256:1a7a84ffde1c6d81806127dae9698066408b8f8239aa6119a78b8b9364a1a505", size = 53523, upload-time = "2026-11-20T02:22:04.531Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/32/c310609fc4f55d72073b914d1b189980247aed55732c7e401426f78e9ae5/quelware_client-0.9.0-py3-none-any.whl", hash = "sha256:0fa764877edd5dfa096fbd548635fc117e541e38b963568a8b85bacfbd5d1590", size = 54651, upload-time = "2026-12-16T09:07:41.412Z" },
 ]
 
 [[package]]
