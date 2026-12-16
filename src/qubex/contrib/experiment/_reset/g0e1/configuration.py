@@ -7,7 +7,6 @@ import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import product
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from rich.prompt import Confirm
@@ -38,7 +37,7 @@ from qubex.system.target_registry import TargetRegistry
 from qubex.system.target_type import TargetType
 from qubex.typing import ConfigurationMode
 
-from .parameters import _frequency_hz, _reset_path, _saved_frequencies
+from .parameters import _frequency_hz
 
 if TYPE_CHECKING:
     from qxdriver_quel1.sysconf.db import SystemConfigDatabase
@@ -48,7 +47,7 @@ logger = logging.getLogger(__name__)
 # Limit combined FNCO and waveform offsets, independently of the AWG bandwidth.
 _MAX_IF_OFFSET_HZ = 800_000_000
 # Cover the default coarse scan and the fine scan around any interior peak.
-_DEFAULT_SWEEP_OFFSETS_GHZ = (-0.080, 0.010)
+_DEFAULT_SWEEP_OFFSETS_GHZ = (-0.080, 0.020)
 
 
 @dataclass(frozen=True)
@@ -68,7 +67,6 @@ def configure_g0e1_reset(
     *,
     frequencies_ghz: Mapping[str, float] | None = None,
     sweep_half_width_ghz: float | None = None,
-    path: Path | str | None = None,
     exclude: str | Collection[str] | None = None,
     confirm: bool = True,
 ) -> dict[str, G0E1PortConfiguration] | None:
@@ -90,13 +88,11 @@ def configure_g0e1_reset(
         channel 1. The last channel carries g0e1. CR can share any channel
         other than channel 0 when it fits along with the assigned tones.
     frequencies_ghz : Mapping[str, float] or None, optional
-        Absolute RF center overrides. Other targets use the saved frequency
-        or half the sum of the GE and resonator frequencies.
+        Absolute RF center overrides for placement. Other targets use the
+        estimate from the configured GE and resonator frequencies.
     sweep_half_width_ghz : float or None, optional
         Reserve this width on each side of the g0e1 center. When omitted,
-        reserve a fixed range of −80 to +10 MHz relative to the g0e1 center.
-    path : Path or str or None, optional
-        Saved calibration file. Defaults to `.calibration/<system_id>/g0e1_reset.yaml`.
+        reserve a fixed range of −80 to +20 MHz relative to the g0e1 center.
     exclude : str or Collection[str] or None, optional
         Exclusions as in `Experiment.configure()`. Defaults to the current
         experiment-system exclusions.
@@ -116,6 +112,8 @@ def configure_g0e1_reset(
     selected targets and exclusions, then prepare and register the reset pulses.
     Apply the configuration outside `exp.modified_frequencies()` scopes.
     The AWG offset limit is ±200 MHz, including the full reserved g0e1 sweep.
+    Placement overrides affect the available band. The default calibration
+    sweep starts from the GE and resonator frequency estimate.
     When layouts cover the same number of CR directions, prefer directions
     available in the standard configuration and then greater frequency margin.
 
@@ -145,11 +143,6 @@ def configure_g0e1_reset(
     overrides = dict(frequencies_ghz or {})
     if set(overrides) - set(labels):
         raise ValueError("g0e1 frequency overrides must refer to selected targets.")
-    system_id = exp.config_loader.system_id
-    calibration_path = _reset_path(system_id, path)
-    saved = _saved_frequencies(
-        calibration_path, system_id, set(labels) - overrides.keys()
-    )
     current = exp.experiment_system
     excluded = (
         current.targets_to_exclude
@@ -161,7 +154,7 @@ def configure_g0e1_reset(
     loader = _load_standard_configuration(exp, excluded=excluded)
     system = loader.get_experiment_system()
     plans, report = _plan_layouts(
-        system, labels, saved | overrides, sweep_offsets_hz, current.cr_targets
+        system, labels, overrides, sweep_offsets_hz, current.cr_targets
     )
     if confirm:
         changes = "\n".join(

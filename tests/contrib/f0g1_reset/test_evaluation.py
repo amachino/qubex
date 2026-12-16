@@ -193,6 +193,10 @@ def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(
         result.data["final_excitation_standard_error"], [0.03] * 3
     )
     figure = result.get_figure()
+    assert (
+        "f0g1 amp 0.95 · ef-reset amp 0.0055 · Drive sweep 0–130 ns"
+        in figure.layout.title.text
+    )
     traces = figure.to_dict()["data"]
     assert all(trace["mode"] == "markers" for trace in traces)
     assert len(traces) == 9
@@ -204,7 +208,11 @@ def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(
     assert tuple(traces[0]["x"]) == (0, 32, 64, 128, 130)
     assert traces[0]["y"][0] == pytest.approx(result.data["populations"][0, 0, 0])
     assert traces[0]["error_y"]["array"][-1] == pytest.approx(0.03)
-    [heatmap] = result.get_figure("final_populations").to_dict()["data"]
+    matrix = result.get_figure("final_populations")
+    assert (
+        "f0g1 amp 0.95 · ef-reset amp 0.0055 · Drive 130 ns" in matrix.layout.title.text
+    )
+    [heatmap] = matrix.to_dict()["data"]
     assert (heatmap["zmin"], heatmap["zmax"]) == (0, 0.05)
     assert tuple(heatmap["x"]) == tuple(heatmap["y"]) == ("g", "e", "f")
     np.testing.assert_allclose(
@@ -338,6 +346,7 @@ def test_population_figure_displays_full_endpoint_error_bars():
         standard_error,
         reset_name="f0g1",
         prepared_states=("g", "e", "f"),
+        amplitude_details="f0g1 amp 0.95 · ef-reset amp 0.0055",
     )
 
     ranges = [

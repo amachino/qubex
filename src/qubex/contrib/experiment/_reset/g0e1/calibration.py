@@ -22,6 +22,7 @@ from qubex.contrib.experiment._reset.calibration import (
     _peak_index,
     _positive,
     _quadratic_center,
+    _resolve_drive_amplitude,
     _Sweep,
     _sweep_figures,
     _UnresolvedCalibration,
@@ -55,8 +56,8 @@ from .pulses import (
     _validate_quel1_carrier,
 )
 
-_G0E1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-80, 11, 6))
-_G0E1_FINE_OFFSETS = tuple(x / 1000 for x in range(-6, 7, 1))
+_G0E1_COARSE_OFFSETS = tuple(mhz / 1000 for mhz in range(-75, 16, 6))
+_G0E1_FINE_OFFSETS = tuple(step * 0.0015 for step in range(-6, 7))
 _E_POPULATION = 1
 _SWEEP_GROUPS = {
     "g0e1_frequency": ("g0e1_coarse", "g0e1_fine"),
@@ -109,9 +110,14 @@ def _frequency_sweep(
         )
         for index, offset in enumerate(offsets)
     }
-    sweep = run.acquire(stage, frequencies, "Frequency (GHz)", schedules)
-    sweep.drive_duration_ns = duration
-    return sweep
+    return run.acquire(
+        stage,
+        frequencies,
+        "Frequency (GHz)",
+        schedules,
+        tones=(tone,),
+        drive_duration_ns=duration,
+    )
 
 
 def _measure_decay(
@@ -133,7 +139,9 @@ def _measure_decay(
         )
         for index, duration in enumerate(durations)
     }
-    sweep = run.acquire(stage, durations, "Drive duration (ns)", schedules)
+    sweep = run.acquire(
+        stage, durations, "Drive duration (ns)", schedules, tones=(tone,)
+    )
     return _decay_time(sweep, _E_POPULATION, stage)
 
 
@@ -142,12 +150,14 @@ def calibrate_g0e1_reset(
     target: str,
     *,
     path: Path | str | None = None,
-    g0e1_amplitude: float = 1.0,
+    reference_frequency_ghz: float | None = None,
+    g0e1_amplitude: float | None = None,
+    ge_rabi_frequency_ghz: float | None = None,
     drive_duration_factor: float = 10.0,
     ramp_duration_ns: float = 16,
     wait_duration_ns: float = 256,
     g0e1_coarse_offsets_ghz: ArrayLike = _G0E1_COARSE_OFFSETS,
-    g0e1_coarse_duration_ns: float = 512,
+    g0e1_coarse_duration_ns: float = 256,
     g0e1_fine_offsets_ghz: ArrayLike = _G0E1_FINE_OFFSETS,
     g0e1_fine_target_population: float = 0.5,
     g0e1_fine_duration_bounds_ns: tuple[float, float] | None = None,
@@ -169,19 +179,28 @@ def calibrate_g0e1_reset(
         pulses. Use `configure_g0e1_reset()` on QuEL-1 or `configure()` on QuEL-3.
     path : Path | str | None, optional
         Output file. Defaults to `.calibration/<system_id>/g0e1_reset.yaml`.
-    g0e1_amplitude : float, optional
-        Fixed normalized drive amplitude in (0, 1]. Defaults to 1.
+    reference_frequency_ghz : float or None, optional
+        Absolute RF reference for the coarse sweep. Defaults to the estimate
+        from the configured GE and resonator frequencies. On QuEL-1 the
+        requested sweep must fit the configured channel.
+    g0e1_amplitude : float or None, optional
+        Explicit normalized drive amplitude in (0, 1]. Specify either this
+        amplitude or `ge_rabi_frequency_ghz`.
+    ge_rabi_frequency_ghz : float or None, optional
+        GE-equivalent Rabi frequency used to calculate the drive amplitude.
+        Defaults to 0.6 GHz when no amplitude is supplied. The calculated
+        amplitude is capped at 1.0.
     drive_duration_factor : float, optional
         Target effective drive time in units of the fitted time constant.
         Defaults to 10. The saved pulse length includes the ramp correction.
     ramp_duration_ns, wait_duration_ns : float, optional
         Time of each ramp and the post-drive wait in ns.
     g0e1_coarse_offsets_ghz, g0e1_fine_offsets_ghz : array_like, optional
-        Offsets from the configured or estimated carrier and from the coarse peak.
-        Coarse offsets default to -80 to +10 MHz in 6 MHz steps. Fine offsets
-        default to ±6 MHz in 1 MHz steps.
+        Offsets from the coarse reference and from the coarse peak, respectively.
+        Coarse offsets default to -75 to +15 MHz in 6 MHz steps. Fine offsets
+        default to ±9 MHz in 1.5 MHz steps.
     g0e1_coarse_duration_ns : float, optional
-        Coarse pulse duration in ns, including both ramps.
+        Coarse pulse duration in ns, including both ramps. Defaults to 256 ns.
     g0e1_fine_target_population, g0e1_fine_duration_bounds_ns : float, tuple or None, optional
         Target transfer fraction above the coarse background and bounds on the
         fine pulse duration in ns. By default the bounds are two ramps and 2048 ns.
@@ -213,9 +232,6 @@ def calibrate_g0e1_reset(
     Use `evaluate_g0e1_reset()` to assess the full reset with the final GE inversion.
     Acquisition runs with automatic reset off. QuEL-3 may deploy the reset alias.
     """
-    amplitude = _positive("g0e1_amplitude", g0e1_amplitude)
-    if amplitude > 1:
-        raise ValueError("g0e1_amplitude must be at most one.")
     drive_factor = _positive("drive_duration_factor", drive_duration_factor)
     fine_target = _positive("g0e1_fine_target_population", g0e1_fine_target_population)
     if fine_target >= 1:
@@ -225,7 +241,25 @@ def calibrate_g0e1_reset(
     factors = _decay_factors("g0e1_decay_duration_factors", g0e1_decay_duration_factors)
 
     backend, ge, reset_label = _configured_reset_target(exp, target)
+    system = exp.experiment_system
+    registered = None
+    if isinstance(backend, Quel1BackendController):
+        registered = system.gen_targets.get(reset_label)
+        if registered is None:
+            raise ValueError(
+                f"No configured g0e1 channel for {target!r}. Run configure_g0e1_reset first."
+            )
     ef_label = _validate_gef_carriers(exp, target)
+    amplitude = _resolve_drive_amplitude(
+        exp,
+        target,
+        amplitude_name="g0e1_amplitude",
+        amplitude=g0e1_amplitude,
+        ge_rabi_frequency_ghz=ge_rabi_frequency_ghz,
+        automatic_limit=1.0,
+    )
+    if amplitude > 1:
+        raise ValueError("g0e1_amplitude must be at most one.")
     system_id = exp.config_loader.system_id
     destination = _reset_path(system_id, path).resolve()
     _load_or_create_reset_file(destination, system_id)
@@ -253,18 +287,14 @@ def calibrate_g0e1_reset(
         "g0e1_fine_duration_bounds_ns", g0e1_fine_duration_bounds_ns
     )
 
-    system = exp.experiment_system
-    registered = system.gen_targets.get(reset_label)
-    if registered is None and isinstance(backend, Quel1BackendController):
-        raise ValueError(
-            f"No configured g0e1 channel for {target!r}. Run configure_g0e1_reset first."
-        )
-    seed = (
-        registered.frequency
-        if registered is not None
-        else _estimate_reset_frequency(system, target)
+    reference = _positive(
+        "reference_frequency_ghz",
+        _estimate_reset_frequency(system, target)
+        if reference_frequency_ghz is None
+        else reference_frequency_ghz,
     )
-    tone = _ResetTone(reset_label, _positive("g0e1 seed frequency", seed), amplitude)
+    carrier = reference if registered is None else registered.frequency
+    tone = _ResetTone(reset_label, carrier, amplitude)
     # Check diagnostic pulse availability before deploying a missing alias.
     exp.pulse.x180(ge.label)
     exp.pulse.x180(ef_label)
@@ -282,7 +312,7 @@ def calibrate_g0e1_reset(
         tone,
         resource,
         period,
-        tone.carrier_ghz + coarse_offsets,
+        reference + coarse_offsets,
         coarse_duration,
     )
     data: dict[str, object] = {"target": target, "sweeps": run.sweeps}

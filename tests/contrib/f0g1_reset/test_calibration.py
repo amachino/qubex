@@ -192,10 +192,20 @@ def test_calibration_rejects_temporary_carrier_overrides(
     assert not session.state.batches
 
 
-def test_full_calibration_saves_a_reusable_reset(session, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("options", "reference", "amplitude"),
+    [
+        ({}, 1.65, 0.95),
+        ({"reference_frequency_ghz": 1.656, "ge_rabi_frequency_ghz": 0.4}, 1.656, 0.8),
+    ],
+    ids=["configured", "explicit-reference-and-rate"],
+)
+def test_full_calibration_saves_a_reusable_reset(
+    session, monkeypatch, tmp_path, options, reference, amplitude
+):
     """The two sweeps and decay fit produce one reusable version 1 reset entry."""
     monkeypatch.chdir(tmp_path)
-    result = calibrate_f0g1_reset(session.exp, "Q064", plot=False)
+    result = calibrate_f0g1_reset(session.exp, "Q064", plot=False, **options)
 
     assert result.data["success"] is True
     assert session.exp.policy == "required"
@@ -207,12 +217,24 @@ def test_full_calibration_saves_a_reusable_reset(session, monkeypatch, tmp_path)
     assert batches[0][2]["calibration_n_shots"] == 8192
     assert result.get_figure("ef_frequency").data
     assert result.get_figure("ef_frequency").layout.width == 600
+    ef_coarse_title, ef_fine_title = [
+        annotation.text
+        for annotation in result.get_figure("ef_frequency").layout.annotations
+    ]
+    for title, stage in ((ef_coarse_title, "coarse"), (ef_fine_title, "reset")):
+        assert f"f0g1 amp {amplitude:g}" in title
+        assert (
+            f"ef-reset amp {result.data['ef_amplitudes'][f'{stage}_applied']:.4g}"
+            in title
+        )
+        assert "Drive 2400 ns" in title
     traces = result.get_figure("f0g1_decay").to_dict()["data"]
     assert traces[0]["x"][0] == 0
     assert traces[0]["y"][0] == pytest.approx(0.12)
     assert traces[-1]["x"][0] == traces[0]["x"][1]
     path = Path(".calibration/144Qv3-quel3/f0g1_reset.yaml")
     saved = yaml.safe_load(path.read_text())["data"]["Q064"]
+    assert saved["f0g1_amplitude"] == pytest.approx(amplitude)
     assert saved["f0g1_frequency_ghz"] == pytest.approx(1.6633, abs=0.00015)
     assert saved["ef_reset_frequency_ghz"] == pytest.approx(3.7886, abs=0.00006)
     assert saved["ef_reset_amplitude"] == pytest.approx(1 / (4 * np.pi * 480 * 0.5))
@@ -223,12 +245,17 @@ def test_full_calibration_saves_a_reusable_reset(session, monkeypatch, tmp_path)
     assert prepare_f0g1_reset(session.exp, "Q064").is_valid()
     first_sweep = list(batches[0][1].values())
     assert all(
-        schedule.get_frequency("Q064-f0g1") == pytest.approx(1.65)
+        schedule.get_frequency("Q064-f0g1") == pytest.approx(reference)
         for schedule in first_sweep
     )
-    assert session.tone(first_sweep[0], "Q064-f0g1")[0] == pytest.approx(1.59)
-    assert session.tone(first_sweep[-1], "Q064-f0g1")[0] == pytest.approx(1.71)
+    assert session.tone(first_sweep[0], "Q064-f0g1")[0] == pytest.approx(
+        reference - 0.06
+    )
+    assert session.tone(first_sweep[-1], "Q064-f0g1")[0] == pytest.approx(
+        reference + 0.06
+    )
     assert session.tone(first_sweep[0], "Q064-f0g1")[1] == pytest.approx(512)
+    assert session.tone(first_sweep[0], "Q064-f0g1")[2] == pytest.approx(amplitude)
     assert session.tone(batches[1][1]["0"], "Q064-f0g1")[1] < 512
     assert session.tone(batches[3][1]["0"], "Q064-ef-reset")[1] == pytest.approx(2400)
     assert session.tone(batches[4][1]["0"], "Q064-ef-reset")[1] == pytest.approx(2400)

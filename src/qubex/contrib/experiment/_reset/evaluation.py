@@ -166,6 +166,7 @@ def _population_figure(
     *,
     reset_name: str,
     prepared_states: tuple[str, ...],
+    amplitude_details: str,
 ) -> go.Figure:
     """Plot the full sweep on a linear axis with analytic errors at the endpoint."""
     figure = make_subplots(
@@ -200,7 +201,10 @@ def _population_figure(
         title_text="Drive duration (ns)", row=len(prepared_states), col=1
     )
     figure.update_layout(
-        title=f"{reset_name} reset: {target}",
+        title=(
+            f"{reset_name} reset: {target}<br>"
+            f"<sup>{amplitude_details} · Drive sweep {durations[0]:g}–{durations[-1]:g} ns</sup>"
+        ),
         template="plotly_white",
         width=DEFAULT_WIDTH,
         height=250 * len(prepared_states),
@@ -216,6 +220,7 @@ def _final_population_figure(
     *,
     reset_name: str,
     prepared_states: tuple[str, ...],
+    amplitude_details: str,
 ) -> go.Figure:
     """Show the final populations and standard errors by initial state."""
     color_max = 0.05
@@ -249,7 +254,7 @@ def _final_population_figure(
     figure.update_layout(
         title=(
             f"{reset_name} reset final populations for {target}"
-            f"<br><sup>{duration:g} ns drive · estimate ± standard error</sup>"
+            f"<br><sup>{amplitude_details} · Drive {duration:g} ns · estimate ± standard error</sup>"
         ),
         template="plotly_white",
         width=DEFAULT_WIDTH,
@@ -267,6 +272,7 @@ def _evaluate_reset(
     preparations: Mapping[str, PulseSchedule],
     resets: Sequence[PulseSchedule],
     parameters: dict[str, object],
+    drive_amplitudes: Sequence[tuple[str, float]],
     calibration: Mapping[str, GefPopulationCalibration] | None,
     options: _EvaluationOptions,
 ) -> Result:
@@ -335,6 +341,9 @@ def _evaluate_reset(
     )
     final_standard_error = standard_error[-1]
     final_covariance = np.stack([fit.population_covariance for fit in grid[-1]])
+    amplitude_details = " · ".join(
+        f"{name} amp {amplitude:.4g}" for name, amplitude in drive_amplitudes
+    )
     final_figure = _final_population_figure(
         target,
         durations[-1],
@@ -342,6 +351,7 @@ def _evaluate_reset(
         final_standard_error,
         reset_name=reset_name,
         prepared_states=prepared_states,
+        amplitude_details=amplitude_details,
     )
     figure = final_figure
     if options.sweep_duration:
@@ -352,6 +362,7 @@ def _evaluate_reset(
             final_standard_error,
             reset_name=reset_name,
             prepared_states=prepared_states,
+            amplitude_details=amplitude_details,
         )
     data: dict[str, object] = {
         "target": target,

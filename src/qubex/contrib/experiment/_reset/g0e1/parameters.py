@@ -65,27 +65,6 @@ def _read_reset_file(path: Path, system_id: str) -> dict[str, Any]:
     return document
 
 
-def _saved_frequencies(
-    path: Path, system_id: str, labels: set[str]
-) -> dict[str, float]:
-    """Read the portion of the reset calibration needed for port planning."""
-    if not labels:
-        return {}
-    try:
-        data = _read_reset_file(path, system_id)["data"]
-    except FileNotFoundError:
-        return {}
-    result: dict[str, float] = {}
-    for label in sorted(labels.intersection(data)):
-        entry = data[label]
-        frequency = entry.get("g0e1_frequency_ghz") if isinstance(entry, dict) else None
-        if isinstance(frequency, bool) or not isinstance(frequency, (int, float)):
-            raise TypeError(f"Invalid g0e1 frequency for {label} in {path}.")
-        _frequency_hz(frequency, f"g0e1 frequency for {label}")
-        result[label] = float(frequency)
-    return result
-
-
 def _load_reset_parameters(
     system_id: str, target: str, path: Path | str | None
 ) -> _ResetParameters:

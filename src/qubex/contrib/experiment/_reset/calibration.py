@@ -28,10 +28,11 @@ from qubex.contrib.experiment.gef_population_estimation import (
 )
 from qubex.experiment import Experiment
 
-from .waveforms import _drive_pulse, _grid_duration
+from .waveforms import _drive_pulse, _grid_duration, _ResetTone
 
 _DEFAULT_N_SHOTS = 2048
 _DEFAULT_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
+_DEFAULT_GE_RABI_FREQUENCY_GHZ = 0.6
 _MIN_DRIVEN_POINTS = 4
 
 
@@ -49,6 +50,7 @@ class _Sweep:
     axis: str
     fit: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
     drive_duration_ns: float | None = None
+    drive_amplitudes: tuple[tuple[str, float], ...] = ()
 
 
 def _positive(name: str, value: float) -> float:
@@ -59,6 +61,42 @@ def _positive(name: str, value: float) -> float:
     if not np.isfinite(resolved) or resolved <= 0.0:
         raise ValueError(f"{name} must be positive and finite.")
     return resolved
+
+
+def _resolve_drive_amplitude(
+    exp: Experiment,
+    target: str,
+    *,
+    amplitude_name: str,
+    amplitude: float | None,
+    ge_rabi_frequency_ghz: float | None,
+    automatic_limit: float,
+) -> float:
+    """Use a manual amplitude or convert and cap a GE-equivalent drive rate."""
+    if amplitude is not None:
+        if ge_rabi_frequency_ghz is not None:
+            raise ValueError(
+                f"Specify either {amplitude_name} or ge_rabi_frequency_ghz."
+            )
+        return _positive(amplitude_name, amplitude)
+
+    rate = (
+        _DEFAULT_GE_RABI_FREQUENCY_GHZ
+        if ge_rabi_frequency_ghz is None
+        else _positive("ge_rabi_frequency_ghz", ge_rabi_frequency_ghz)
+    )
+    ge_label = exp.ctx.resolve_ge_label(target)
+    try:
+        requested = _positive(
+            "GE-equivalent control amplitude",
+            exp.calc_control_amplitude(ge_label, rate),
+        )
+    except (TypeError, ValueError, ZeroDivisionError) as exc:
+        raise ValueError(
+            f"Cannot convert the GE Rabi frequency for {ge_label!r}. "
+            f"Run obtain_rabi_params() or specify {amplitude_name} directly."
+        ) from exc
+    return min(requested, automatic_limit)
 
 
 def _grid(name: str, values: ArrayLike, minimum_size: int = 3) -> NDArray[np.float64]:
@@ -221,6 +259,9 @@ class _CalibrationAcquisition:
         coordinates: NDArray[np.float64],
         axis: str,
         schedules: Mapping[str, PulseSchedule],
+        *,
+        tones: Sequence[_ResetTone],
+        drive_duration_ns: float | None = None,
     ) -> _Sweep:
         """Measure one sweep and retain the GEF calibration for the next stage."""
         with self.exp.use_reset("off"):
@@ -246,6 +287,11 @@ class _CalibrationAcquisition:
             np.stack([fit.population for fit in selected]),
             np.stack([fit.population_standard_error for fit in selected]),
             axis,
+            drive_duration_ns=drive_duration_ns,
+            drive_amplitudes=tuple(
+                (tone.label.removeprefix(f"{self.target}-"), tone.amplitude)
+                for tone in tones
+            ),
         )
         self.sweeps[stage] = sweep
         return sweep
@@ -318,6 +364,19 @@ def _decay_time(sweep: _Sweep, column: int, stage: str) -> float:
     return float(tau)
 
 
+def _sweep_title(stage: str, sweep: _Sweep) -> str:
+    """Label a calibration panel with its actual drive settings."""
+    amplitudes = " · ".join(
+        f"{name} amp {amplitude:.4g}" for name, amplitude in sweep.drive_amplitudes
+    )
+    duration = (
+        f"Drive {sweep.drive_duration_ns:g} ns"
+        if sweep.drive_duration_ns is not None
+        else f"Drive sweep {sweep.x[0]:g}–{sweep.x[-1]:g} ns"
+    )
+    return f"{stage}<br><sup>{amplitudes} · {duration}</sup>"
+
+
 def _sweep_figures(
     sweeps: Mapping[str, _Sweep], groups: Mapping[str, Sequence[str]]
 ) -> dict[str, go.Figure]:
@@ -327,7 +386,13 @@ def _sweep_figures(
         measured = [key for key in stages if key in sweeps]
         if not measured:
             continue
-        figure = make_subplots(rows=len(measured), cols=1, subplot_titles=measured)
+        figure = make_subplots(
+            rows=len(measured),
+            cols=1,
+            subplot_titles=tuple(
+                _sweep_title(stage, sweeps[stage]) for stage in measured
+            ),
+        )
         for row, key in enumerate(measured, start=1):
             sweep = sweeps[key]
             for index, state in enumerate("gef"):

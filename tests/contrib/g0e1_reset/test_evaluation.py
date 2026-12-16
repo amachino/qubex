@@ -125,6 +125,7 @@ def test_evaluation_measures_two_preparations_and_f_population(
         == {"g", "e"}
     )
     figure = result.get_figure()
+    assert "g0e1 amp 1 · Drive sweep 0–20 ns" in figure.layout.title.text
     traces = figure.to_dict()["data"]
     assert all(trace["mode"] == "markers" for trace in traces)
     assert len(traces) == 6
@@ -132,6 +133,7 @@ def test_evaluation_measures_two_preparations_and_f_population(
     assert figure.layout.width == 600
     assert tuple(traces[0]["x"]) == (0, 8, 16, 20)
     matrix = result.get_figure("final_populations")
+    assert "g0e1 amp 1 · Drive 20 ns" in matrix.layout.title.text
     [heatmap] = matrix.to_dict()["data"]
     assert heatmap["type"] == "heatmap"
     assert (heatmap["zmin"], heatmap["zmax"]) == (0, 0.05)

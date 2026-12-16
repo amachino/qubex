@@ -181,6 +181,7 @@ def evaluate_g0e1_reset(
         preparations={"g": ground, "e": excited},
         resets=resets,
         parameters=parameters.model_dump(),
+        drive_amplitudes=(("g0e1", tone.amplitude),),
         calibration=calibration,
         options=options,
     )

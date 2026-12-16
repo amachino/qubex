@@ -154,6 +154,10 @@ def evaluate_f0g1_reset(
         preparations=preparations,
         resets=resets,
         parameters=parameters.model_dump(),
+        drive_amplitudes=(
+            ("f0g1", parameters.f0g1_amplitude),
+            ("ef-reset", parameters.ef_reset_amplitude),
+        ),
         calibration=calibration,
         options=options,
     )

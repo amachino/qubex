@@ -22,6 +22,7 @@ from qubex.contrib.experiment._reset.calibration import (
     _peak_index,
     _positive,
     _quadratic_center,
+    _resolve_drive_amplitude,
     _Sweep,
     _sweep_figures,
     _UnresolvedCalibration,
@@ -133,7 +134,7 @@ class _CalibrationRun(_CalibrationAcquisition):
         duration: float,
     ) -> _Sweep:
         """Sweep the last tone in baseband while keeping its carrier fixed."""
-        sweep = self.measure(
+        return self.measure(
             stage,
             state,
             frequencies,
@@ -146,8 +147,6 @@ class _CalibrationRun(_CalibrationAcquisition):
                 for f in frequencies
             ],
         )
-        sweep.drive_duration_ns = duration
-        return sweep
 
     def measure(
         self,
@@ -179,7 +178,16 @@ class _CalibrationRun(_CalibrationAcquisition):
             )
             for index, (duration, tones) in enumerate(points)
         }
-        return self.acquire(stage, coordinates, axis, schedules)
+        first_duration, first_tones = points[0]
+        is_fixed_duration = all(duration == first_duration for duration, _ in points)
+        return self.acquire(
+            stage,
+            coordinates,
+            axis,
+            schedules,
+            tones=first_tones,
+            drive_duration_ns=first_duration if is_fixed_duration else None,
+        )
 
     def _validate_sweep_band(
         self, points: Sequence[tuple[float, tuple[_ResetTone, ...]]]
@@ -258,8 +266,9 @@ def calibrate_f0g1_drive(
     exp: Experiment,
     target: str,
     *,
-    f0g1_amplitude: float = 0.95,
-    reset_resonator_frequency_ghz: float | None = None,
+    f0g1_amplitude: float | None = None,
+    ge_rabi_frequency_ghz: float | None = None,
+    reference_frequency_ghz: float | None = None,
     ramp_duration_ns: float = 16,
     wait_duration_ns: float = 256,
     f0g1_coarse_offsets_ghz: ArrayLike = _F0G1_COARSE_OFFSETS,
@@ -282,15 +291,20 @@ def calibrate_f0g1_drive(
     ----------
     exp, target : Experiment, str
         Connected and configured experiment and active qubit label.
-    f0g1_amplitude : float
-        Normalized drive amplitude between zero and one.
-    reset_resonator_frequency_ghz : float | None
-        Frequency subtracted from GE + EF to seed the sweep. Defaults to the
-        configured readout frequency.
+    f0g1_amplitude : float or None
+        Explicit normalized drive amplitude in (0, 1). Specify either this
+        amplitude or `ge_rabi_frequency_ghz`.
+    ge_rabi_frequency_ghz : float or None
+        GE-equivalent Rabi frequency used to calculate the drive amplitude.
+        Defaults to 0.6 GHz when no amplitude is supplied. The calculated
+        amplitude is capped at 0.95 to leave room for the EF tone.
+    reference_frequency_ghz : float or None
+        Absolute RF reference for the coarse f0g1 sweep. Defaults to the
+        configured GE plus EF frequencies minus the configured readout frequency.
     ramp_duration_ns, wait_duration_ns : float
         Time of each ramp and the post-drive wait in ns.
     f0g1_coarse_offsets_ghz, f0g1_fine_offsets_ghz : array_like
-        Offsets relative to the seed and to the coarse peak, respectively.
+        Offsets relative to the coarse reference and to the coarse peak, respectively.
     f0g1_coarse_duration_ns : float
         Coarse pulse duration including the ramps.
     f0g1_fine_target_population, f0g1_fine_duration_bounds_ns : float, tuple or None
@@ -322,9 +336,6 @@ def calibrate_f0g1_drive(
     shots with automatic reset temporarily off. Temporary frequency overrides
     on the f0g1, GE, EF, or readout channels raise an error.
     """
-    amplitude = _positive("f0g1_amplitude", f0g1_amplitude)
-    if amplitude >= 1:
-        raise ValueError("f0g1_amplitude must leave room for the ef reset tone.")
     if _positive("f0g1_fine_target_population", f0g1_fine_target_population) >= 1:
         raise ValueError("f0g1_fine_target_population must be between zero and one.")
     coarse_offsets = _grid("f0g1_coarse_offsets_ghz", f0g1_coarse_offsets_ghz)
@@ -343,6 +354,16 @@ def calibrate_f0g1_drive(
         shot_interval=shot_interval,
         enable_tqdm=enable_tqdm,
     )
+    amplitude = _resolve_drive_amplitude(
+        exp,
+        target,
+        amplitude_name="f0g1_amplitude",
+        amplitude=f0g1_amplitude,
+        ge_rabi_frequency_ghz=ge_rabi_frequency_ghz,
+        automatic_limit=0.95,
+    )
+    if amplitude >= 1:
+        raise ValueError("f0g1_amplitude must leave room for the ef reset tone.")
     coarse_duration = _grid_duration(
         "f0g1_coarse_duration_ns",
         _positive("f0g1_coarse_duration_ns", f0g1_coarse_duration_ns),
@@ -353,18 +374,19 @@ def calibrate_f0g1_drive(
     fine_bounds = run.fine_duration_bounds(
         "f0g1_fine_duration_bounds_ns", f0g1_fine_duration_bounds_ns
     )
-    ge = exp.targets[exp.ctx.resolve_ge_label(target)].frequency
-    ef = exp.targets[exp.ctx.resolve_ef_label(target)].frequency
-    resonator = reset_resonator_frequency_ghz
-    if resonator is None:
-        resonator = exp.targets[exp.ctx.resolve_read_label(target)].frequency
-    seed = _positive(
-        "f0g1 seed frequency",
-        _positive("ge frequency", ge)
-        + _positive("ef frequency", ef)
-        - _positive("reset_resonator_frequency_ghz", resonator),
+    reference = reference_frequency_ghz
+    if reference is None:
+        ge = exp.targets[exp.ctx.resolve_ge_label(target)].frequency
+        ef = exp.targets[exp.ctx.resolve_ef_label(target)].frequency
+        readout = exp.targets[exp.ctx.resolve_read_label(target)].frequency
+        reference = (
+            _positive("ge frequency", ge)
+            + _positive("ef frequency", ef)
+            - _positive("readout frequency", readout)
+        )
+    tone = _ResetTone(
+        f"{target}-f0g1", _positive("reference_frequency_ghz", reference), amplitude
     )
-    tone = _ResetTone(f"{target}-f0g1", seed, amplitude)
     frequency = tau = None
     failed_stage = message = None
     try:
@@ -408,12 +430,14 @@ def _join_sweeps(first: _Sweep, second: _Sweep) -> _Sweep:
     """Combine a frequency sweep and its additional points in frequency order."""
     x = np.r_[first.x, second.x]
     order = np.argsort(x)
-    return _Sweep(
-        x[order],
-        np.concatenate((first.populations, second.populations))[order],
-        np.concatenate((first.standard_error, second.standard_error))[order],
-        first.axis,
-        drive_duration_ns=first.drive_duration_ns,
+    return replace(
+        first,
+        x=x[order],
+        populations=np.concatenate((first.populations, second.populations))[order],
+        standard_error=np.concatenate((first.standard_error, second.standard_error))[
+            order
+        ],
+        fit=None,
     )
 
 
@@ -505,8 +529,9 @@ def calibrate_f0g1_reset(
     *,
     path: Path | str | None = None,
     f0g1_calibration: F0G1DriveCalibration | None = None,
-    f0g1_amplitude: float = 0.95,
-    reset_resonator_frequency_ghz: float | None = None,
+    f0g1_amplitude: float | None = None,
+    ge_rabi_frequency_ghz: float | None = None,
+    reference_frequency_ghz: float | None = None,
     drive_duration_factor: float = 20.0,
     ramp_duration_ns: float = 16,
     wait_duration_ns: float = 256,
@@ -542,6 +567,12 @@ def calibrate_f0g1_reset(
     f0g1_calibration : F0G1DriveCalibration | None
         Resume at ef using a successful single-tone result, including its
         ramp, wait and GEF calibration.
+    f0g1_amplitude, ge_rabi_frequency_ghz : float or None
+        Set the normalized amplitude or GE-equivalent Rabi frequency for a
+        new single-tone calibration as in `calibrate_f0g1_drive`.
+    reference_frequency_ghz : float or None
+        Absolute RF reference for a new single-tone f0g1 sweep. See
+        `calibrate_f0g1_drive` for how the default reference is estimated.
     drive_duration_factor : float
         Target effective drive time in units of the fitted single-tone decay time.
         The saved pulse length includes the ramp correction.
@@ -607,7 +638,8 @@ def calibrate_f0g1_reset(
             exp,
             target,
             f0g1_amplitude=f0g1_amplitude,
-            reset_resonator_frequency_ghz=reset_resonator_frequency_ghz,
+            ge_rabi_frequency_ghz=ge_rabi_frequency_ghz,
+            reference_frequency_ghz=reference_frequency_ghz,
             ramp_duration_ns=ramp_duration_ns,
             wait_duration_ns=wait_duration_ns,
             f0g1_coarse_offsets_ghz=f0g1_coarse_offsets_ghz,

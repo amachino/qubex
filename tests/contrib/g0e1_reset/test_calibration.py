@@ -2,11 +2,12 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import yaml
-from qxpulse import Rect
+from qxpulse import FlatTop, Rect
 
 import qubex.contrib.experiment._reset.calibration as acquisition
 from qubex import contrib
@@ -14,6 +15,7 @@ from qubex.contrib import experiment as experiment_contrib
 from qubex.contrib.experiment.g0e1_reset import calibrate_g0e1_reset, prepare_g0e1_reset
 from qubex.contrib.experiment.gef_population_estimation import GefPopulationCalibration
 from qubex.experiment.models.result import Result
+from qubex.system import TargetType
 
 
 @pytest.fixture
@@ -27,8 +29,10 @@ def calibration_session(quel3_session, monkeypatch):
         frequency_e=6.2, frequency_g=6.19, frequency=6.18
     )
     exp.ctx.experiment_system = system
+    exp.ctx.resolve_ge_label = lambda label: label
     exp.ctx.resolve_ef_label = lambda label: f"{label}-ef"
     exp.ctx.resolve_read_label = lambda label: f"R{label}"
+    exp.calc_control_amplitude = Mock(side_effect=lambda _, rate: rate / 0.5)
     exp.pulse = SimpleNamespace(
         x180=lambda _: Rect(duration=10, amplitude=0.3, sampling_period=0.4)
     )
@@ -70,11 +74,28 @@ def _gef_result(sequences, e_population, calibration):
 
 
 @pytest.mark.parametrize(
-    ("fine_options", "fine_duration", "tau", "saved_duration", "decay_points"),
+    ("options", "fine_duration", "tau", "saved_duration", "decay_points", "amplitude"),
     [
-        ({"g0e1_fine_duration_bounds_ns": (128, 2048)}, 286, 185.013, 1873.6, 6),
-        ({"g0e1_fine_duration_bounds_ns": (38.7, 38.8)}, 38.8, 55.013, 573.6, 5),
-        ({"g0e1_coarse_duration_ns": 32}, 32, 28.013, 303.6, 5),
+        ({"g0e1_fine_duration_bounds_ns": (128, 2048)}, 132.8, 185.013, 1873.6, 6, 1.0),
+        (
+            {
+                "g0e1_fine_duration_bounds_ns": (38.7, 38.8),
+                "ge_rabi_frequency_ghz": 0.4,
+            },
+            38.8,
+            55.013,
+            573.6,
+            5,
+            0.8,
+        ),
+        (
+            {"g0e1_coarse_duration_ns": 32, "g0e1_amplitude": 0.65},
+            32,
+            28.013,
+            303.6,
+            5,
+            0.65,
+        ),
     ],
     ids=["explicit-bounds", "single-sample-grid-point", "default-two-ramps"],
 )
@@ -82,11 +103,12 @@ def test_calibration_saves_frequency_and_ten_decay_times(
     calibration_session,
     save_reset_settings,
     monkeypatch,
-    fine_options,
+    options,
     fine_duration,
     tau,
     saved_duration,
     decay_points,
+    amplitude,
 ):
     """Calibrate the e-population peak and save ten time constants on the sample grid."""
     exp = calibration_session
@@ -106,14 +128,24 @@ def test_calibration_saves_frequency_and_ten_decay_times(
         schedules = list(sequences.values())
         batches.append(schedules)
         assert all(schedule.labels == ["Q00-g0e1"] for schedule in schedules)
+        driven = schedules[0 if index < 2 else 1]
+        expected_pulse = FlatTop(
+            duration=driven.duration - 256,
+            tau=16,
+            amplitude=amplitude,
+            sampling_period=0.4,
+        )
+        assert np.max(np.abs(driven.get_sampled_sequence("Q00-g0e1"))) == pytest.approx(
+            np.max(np.abs(expected_pulse.values))
+        )
         if index < 2:
             assert all(
                 schedule.get_frequency("Q00-g0e1") == 5.6 for schedule in schedules
             )
             expected = (
-                5.6 + np.arange(-80, 11, 6) / 1000
+                5.6 + np.arange(-75, 16, 6) / 1000
                 if index == 0
-                else 5.592 + np.arange(-6, 7) / 1000
+                else 5.591 + np.arange(-6, 7) * 0.0015
             )
             samples = np.stack(
                 [
@@ -139,23 +171,42 @@ def test_calibration_saves_frequency_and_ten_decay_times(
         exp,
         "Q00",
         path=path,
-        **fine_options,
+        **options,
         plot=False,
         enable_tqdm=False,
     )
 
     assert exp.policy == "required"
     exp.register_custom_target.assert_called_once()
+    if "g0e1_amplitude" in options:
+        exp.calc_control_amplitude.assert_not_called()
+    else:
+        exp.calc_control_amplitude.assert_called_once_with(
+            "Q00", options.get("ge_rabi_frequency_ghz", 0.6)
+        )
     assert [len(batch) for batch in batches] == [16, 13, decay_points]
     assert result.data["success"] is True
     assert result.data["tau_ge_ns"] == pytest.approx(tau)
     decay = result.data["sweeps"]["g0e1_decay"]
+    assert result.data["sweeps"]["g0e1_coarse"].drive_duration_ns == pytest.approx(
+        options.get("g0e1_coarse_duration_ns", 256)
+    )
     assert result.data["sweeps"]["g0e1_fine"].drive_duration_ns == pytest.approx(
         fine_duration
     )
     if fine_duration == 32:
         np.testing.assert_allclose(decay.x, [0, 32, 64, 96, 128])
     figure = result.get_figure("g0e1_decay")
+    [decay_title] = [annotation.text for annotation in figure.layout.annotations]
+    assert f"g0e1 amp {amplitude:g}" in decay_title
+    assert f"Drive sweep 0–{decay.x[-1]:g} ns" in decay_title
+    frequency_figure = result.get_figure("g0e1_frequency")
+    coarse_title, fine_title = [
+        annotation.text for annotation in frequency_figure.layout.annotations
+    ]
+    assert f"g0e1 amp {amplitude:g}" in coarse_title
+    assert f"Drive {options.get('g0e1_coarse_duration_ns', 256):g} ns" in coarse_title
+    assert f"Drive {fine_duration:g} ns" in fine_title
     traces = figure.to_dict()["data"]
     assert figure.layout.width == 600
     assert traces[1]["x"][0] == 0
@@ -167,13 +218,42 @@ def test_calibration_saves_frequency_and_ten_decay_times(
     assert result.data["reset_parameters"]["drive_duration_ns"] == pytest.approx(
         saved_duration
     )
-    assert result.data["reset_parameters"]["g0e1_amplitude"] == 1.0
+    assert result.data["reset_parameters"]["g0e1_amplitude"] == pytest.approx(amplitude)
     saved = yaml.safe_load(path.read_text())
     entries = saved["data"]
     assert entries["Q00"] == result.data["reset_parameters"]
     assert entries["Q01"] == original["data"]["Q01"]
     assert saved["metadata"] == original["metadata"]
     assert prepare_g0e1_reset(exp, "Q00", path=path).is_valid()
+
+
+@pytest.mark.parametrize(
+    ("options", "conversion_error", "message"),
+    [
+        (
+            {},
+            ValueError("Rabi parameters are not stored."),
+            r"obtain_rabi_params.*g0e1_amplitude",
+        ),
+        (
+            {},
+            TypeError("Rabi frequency is None."),
+            r"obtain_rabi_params.*g0e1_amplitude",
+        ),
+        ({"g0e1_amplitude": 0.8, "ge_rabi_frequency_ghz": 0.4}, None, "Specify either"),
+    ],
+)
+def test_calibration_rejects_unusable_drive_amplitude(
+    calibration_session, options, conversion_error, message
+):
+    """Stop before deploying an alias if the drive amplitude cannot be resolved."""
+    exp = calibration_session
+    exp.calc_control_amplitude.side_effect = conversion_error
+
+    with pytest.raises(ValueError, match=message):
+        calibrate_g0e1_reset(exp, "Q00", plot=False, **options)
+
+    exp.register_custom_target.assert_not_called()
 
 
 def test_calibration_rejects_too_few_driven_durations_before_acquisition(
@@ -216,12 +296,26 @@ def test_decay_fit_uses_the_first_driven_point_as_its_time_origin():
     np.testing.assert_allclose(sweep.fit[0][[0, -1]], durations[[1, -1]])
 
 
-def test_unresolved_peak_leaves_saved_settings_intact(
-    calibration_session, save_reset_settings, monkeypatch
+@pytest.mark.parametrize(
+    ("frequency_options", "reference"),
+    [({}, 5.6), ({"reference_frequency_ghz": 5.61}, 5.61)],
+)
+def test_recalibration_uses_selected_reference_with_a_saved_frequency_and_alias(
+    calibration_session, save_reset_settings, monkeypatch, frequency_options, reference
 ):
-    """A flat sweep returns diagnostics without replacing a previous calibration."""
-    path = save_reset_settings("Q00")
+    """Sweep around the selected reference when a calibration and alias already exist."""
+    exp = calibration_session
+    path = save_reset_settings("Q00", g0e1_frequency_ghz=5.59)
     previous = path.read_bytes()
+    exp.register_custom_target(
+        label="Q00-g0e1",
+        frequency=5.59,
+        box_id="Q3",
+        port_number=2,
+        qubit_label="Q00",
+        target_type=TargetType.CTRL_RESET,
+    )
+    exp.register_custom_target.reset_mock()
     monkeypatch.setattr(
         acquisition,
         "measure_gef_populations",
@@ -230,11 +324,18 @@ def test_unresolved_peak_leaves_saved_settings_intact(
         ),
     )
 
-    result = calibrate_g0e1_reset(calibration_session, "Q00", path=path, plot=False)
+    result = calibrate_g0e1_reset(
+        exp, "Q00", path=path, plot=False, **frequency_options
+    )
 
     assert result.data["success"] is False
     assert result.data["failed_stage"] == "g0e1_coarse"
     assert list(result.data["sweeps"]) == ["g0e1_coarse"]
+    np.testing.assert_allclose(
+        result.data["sweeps"]["g0e1_coarse"].x,
+        reference + np.arange(-75, 16, 6) / 1000,
+    )
+    exp.register_custom_target.assert_not_called()
     assert path.read_bytes() == previous
 
 

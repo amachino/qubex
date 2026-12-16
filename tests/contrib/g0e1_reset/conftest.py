@@ -72,7 +72,7 @@ def quel3_session(monkeypatch):
         *, label, frequency, box_id, port_number, qubit_label, target_type
     ):
         targets[label] = SimpleNamespace(
-            channel=channel, type=target_type, qubit=qubit_label
+            channel=channel, type=target_type, qubit=qubit_label, frequency=frequency
         )
         instruments[label] = InstrumentSpec(
             alias=label,
