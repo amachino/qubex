@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import Collection
 
+from qubex.backend.quel3 import Quel3BackendController
 from qubex.experiment.experiment_context import ExperimentContext
 from qubex.measurement import Measurement
 from qubex.pulse import set_sampling_period
@@ -167,6 +168,11 @@ class SessionService:
 
         self.ctx.reset_schedules.clear()
         system_manager = self.ctx.system_manager
+        previous_backend = self.ctx.backend_controller
+        was_connected = (
+            isinstance(previous_backend, Quel3BackendController)
+            and previous_backend.is_connected
+        )
         system_manager.load(
             chip_id=self.ctx.chip_id,
             system_id=self.ctx.config_loader.system_id,
@@ -181,6 +187,15 @@ class SessionService:
             target_labels=list(self.ctx.targets),
             confirm=confirm,
         )
+        backend = self.ctx.backend_controller
+        if (
+            was_connected
+            and isinstance(backend, Quel3BackendController)
+            and backend is not previous_backend
+        ):
+            active_box_ids = list(dict.fromkeys([*self.ctx.box_ids, *resolved_box_ids]))
+            backend.connect(active_box_ids, keep_deployed_instruments=True)
+            system_manager.pull(active_box_ids)
         self._sync_pulse_sampling_period()
 
     def reset_awg_and_capunits(

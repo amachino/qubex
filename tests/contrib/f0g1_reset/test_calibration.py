@@ -5,6 +5,7 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import plotly.graph_objects as go
@@ -205,9 +206,12 @@ def test_full_calibration_saves_a_reusable_reset(
 ):
     """The two sweeps and decay fit produce one reusable version 1 reset entry."""
     monkeypatch.chdir(tmp_path)
+    convert = Mock(wraps=session.exp.calc_control_amplitude)
+    monkeypatch.setattr(session.exp, "calc_control_amplitude", convert)
     result = calibrate_f0g1_reset(session.exp, "Q064", plot=False, **options)
 
     assert result.data["success"] is True
+    convert.assert_any_call("Q064", options.get("ge_rabi_frequency_ghz", 1.0))
     assert session.exp.policy == "required"
     batches = session.state.batches
     assert [len(sequences) for _, sequences, _ in batches] == [21, 21, 6, 19, 33, 4]

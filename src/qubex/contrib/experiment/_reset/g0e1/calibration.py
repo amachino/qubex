@@ -56,6 +56,7 @@ from .pulses import (
     _validate_quel1_carrier,
 )
 
+_DEFAULT_GE_RABI_FREQUENCY_GHZ = 1.0
 _G0E1_COARSE_OFFSETS = tuple(mhz / 1000 for mhz in range(-75, 16, 6))
 _G0E1_FINE_OFFSETS = tuple(step * 0.0015 for step in range(-6, 7))
 _E_POPULATION = 1
@@ -188,7 +189,7 @@ def calibrate_g0e1_reset(
         amplitude or `ge_rabi_frequency_ghz`.
     ge_rabi_frequency_ghz : float or None, optional
         GE-equivalent Rabi frequency used to calculate the drive amplitude.
-        Defaults to 0.6 GHz when no amplitude is supplied. The calculated
+        Defaults to 1.0 GHz when no amplitude is supplied. The calculated
         amplitude is capped at 1.0.
     drive_duration_factor : float, optional
         Target effective drive time in units of the fitted time constant.
@@ -256,6 +257,7 @@ def calibrate_g0e1_reset(
         amplitude_name="g0e1_amplitude",
         amplitude=g0e1_amplitude,
         ge_rabi_frequency_ghz=ge_rabi_frequency_ghz,
+        default_ge_rabi_frequency_ghz=_DEFAULT_GE_RABI_FREQUENCY_GHZ,
         automatic_limit=1.0,
     )
     if amplitude > 1:

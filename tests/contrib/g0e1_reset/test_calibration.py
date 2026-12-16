@@ -182,7 +182,7 @@ def test_calibration_saves_frequency_and_ten_decay_times(
         exp.calc_control_amplitude.assert_not_called()
     else:
         exp.calc_control_amplitude.assert_called_once_with(
-            "Q00", options.get("ge_rabi_frequency_ghz", 0.6)
+            "Q00", options.get("ge_rabi_frequency_ghz", 1.0)
         )
     assert [len(batch) for batch in batches] == [16, 13, decay_points]
     assert result.data["success"] is True

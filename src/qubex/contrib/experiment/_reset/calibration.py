@@ -32,7 +32,6 @@ from .waveforms import _drive_pulse, _grid_duration, _ResetTone
 
 _DEFAULT_N_SHOTS = 2048
 _DEFAULT_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
-_DEFAULT_GE_RABI_FREQUENCY_GHZ = 0.6
 _MIN_DRIVEN_POINTS = 4
 
 
@@ -70,6 +69,7 @@ def _resolve_drive_amplitude(
     amplitude_name: str,
     amplitude: float | None,
     ge_rabi_frequency_ghz: float | None,
+    default_ge_rabi_frequency_ghz: float,
     automatic_limit: float,
 ) -> float:
     """Use a manual amplitude or convert and cap a GE-equivalent drive rate."""
@@ -81,7 +81,7 @@ def _resolve_drive_amplitude(
         return _positive(amplitude_name, amplitude)
 
     rate = (
-        _DEFAULT_GE_RABI_FREQUENCY_GHZ
+        default_ge_rabi_frequency_ghz
         if ge_rabi_frequency_ghz is None
         else _positive("ge_rabi_frequency_ghz", ge_rabi_frequency_ghz)
     )

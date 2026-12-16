@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+import pytest
+
+from qubex.backend.quel3 import Quel3BackendController
 from qubex.experiment.experiment_context import ExperimentContext
 from qubex.experiment.services.session_service import (
     SessionService,
@@ -21,6 +24,9 @@ class _SystemManagerStub:
 
     def push(self, **kwargs: object) -> None:
         self._calls.append(("system_manager.push", dict(kwargs)))
+
+    def pull(self, box_ids: list[str]) -> None:
+        self._calls.append(("system_manager.pull", {"box_ids": box_ids}))
 
     def is_synced(self, *, box_ids: list[str]) -> bool:
         return len(box_ids) > 0
@@ -213,6 +219,59 @@ def test_configure_uses_system_manager_and_sync_hook(monkeypatch) -> None:
         ),
     ]
     assert sync_calls == ["sync", "sync"]
+
+
+@pytest.mark.parametrize(
+    ("connected", "replace", "should_reconnect"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_configure_restores_connection_only_for_replaced_quel3_controller(
+    monkeypatch, connected: bool, replace: bool, should_reconnect: bool
+) -> None:
+    """Reconnect a previously connected QuEL-3 after pushing the new configuration."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    system_manager = _SystemManagerStub(calls)
+    context = _ContextStub(
+        system_manager=system_manager,
+        measurement=_MeasurementStub(calls),
+        config_path="config-dir",
+        params_path="params-dir",
+        calls=calls,
+    )
+    original = Quel3BackendController()
+    monkeypatch.setattr(original.connection_manager, "_is_connected", connected)
+    context.backend_controller = original
+    load = system_manager.load
+
+    def load_configuration(**kwargs: object) -> None:
+        load(**kwargs)
+        if replace:
+            backend = Quel3BackendController()
+            monkeypatch.setattr(
+                backend,
+                "connect",
+                lambda box_ids, **kwargs: calls.append(
+                    ("backend.connect", {"box_ids": box_ids, **kwargs})
+                ),
+            )
+            context.backend_controller = backend
+
+    monkeypatch.setattr(system_manager, "load", load_configuration)
+    monkeypatch.setattr(SessionService, "_sync_pulse_sampling_period", lambda self: 0.4)
+    service = SessionService(experiment_context=cast(ExperimentContext, context))
+
+    service.configure(box_ids=["Q2A", "Q2C"])
+
+    expected = ["system_manager.load", "system_manager.push"]
+    assert calls[1][1]["box_ids"] == ["Q2A", "Q2C"]
+    if should_reconnect:
+        expected.extend(("backend.connect", "system_manager.pull"))
+        assert calls[-2][1] == {
+            "box_ids": ["Q2A", "Q2B", "Q2C"],
+            "keep_deployed_instruments": True,
+        }
+        assert calls[-1][1] == {"box_ids": ["Q2A", "Q2B", "Q2C"]}
+    assert [name for name, _ in calls] == expected
 
 
 def test_configure_reloads_with_active_system_id(monkeypatch) -> None:

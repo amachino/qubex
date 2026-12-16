@@ -392,6 +392,7 @@ class Quel3BackendController(BackendController):
         box_names: str | list[str] | None = None,
         *,
         parallel: bool | None = None,
+        keep_deployed_instruments: bool = False,
     ) -> None:
         """
         Connect to quelware and load existing instruments into the execution cache.
@@ -403,10 +404,15 @@ class Quel3BackendController(BackendController):
         a string selects one unit, `None` selects all units, and an empty list
         probes the endpoint without loading instruments. Duplicate normalized
         aliases emit a warning and keep the last instrument in readback order,
-        without changing hardware. Connection, unit-label
+        without changing hardware. After configuration, use
+        `keep_deployed_instruments=True` to require that deployed bindings in
+        the selected units still match the readback. Connection, unit-label
         validation, or readback failure leaves the controller disconnected with
         an empty cache and propagates the error.
         """
+        deployed = (
+            self._instrument_cache.snapshot() if keep_deployed_instruments else {}
+        )
         self._instrument_cache.clear()
         unit_labels = [box_names] if isinstance(box_names, str) else box_names
         try:
@@ -420,6 +426,10 @@ class Quel3BackendController(BackendController):
                 unit_labels=() if unit_labels is None else unit_labels,
                 parallel=True if parallel is None else parallel,
             )
+            if deployed:
+                instrument_infos = self._match_deployed_instruments(
+                    instrument_infos, deployed, unit_labels
+                )
             self._instrument_cache.replace_all(
                 instrument_infos=instrument_infos,
                 allow_duplicate_aliases=True,
@@ -427,6 +437,32 @@ class Quel3BackendController(BackendController):
         except Exception:
             self.disconnect()
             raise
+
+    @staticmethod
+    def _match_deployed_instruments(
+        instrument_infos: Sequence[InstrumentInfoProtocol],
+        deployed: Mapping[str, InstrumentInfoProtocol],
+        unit_labels: Sequence[str] | None,
+    ) -> tuple[InstrumentInfoProtocol, ...]:
+        """Keep fresh readback only and verify deployed aliases on selected units."""
+        expected = {
+            alias: (info.id, info.port_id)
+            for alias, info in deployed.items()
+            if unit_labels is None or info.port_id.partition(":")[0] in unit_labels
+        }
+        confirmed = []
+        missing = set(expected)
+        for info in instrument_infos:
+            alias = InstrumentCache.alias_for(info)
+            binding = (info.id, info.port_id)
+            if expected.get(alias, binding) == binding:
+                confirmed.append(info)
+                missing.discard(alias)
+        if missing:
+            raise ValueError(
+                f"QuEL-3 readback did not confirm deployed instruments: {', '.join(sorted(missing))}."
+            )
+        return tuple(confirmed)
 
     def disconnect(self) -> None:
         """Disconnect backend resources."""

@@ -56,6 +56,7 @@ from .pulses import (
     _validate_diagnostic_carriers,
 )
 
+_DEFAULT_GE_RABI_FREQUENCY_GHZ = 1.0
 _F0G1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-60, 61, 6))
 _F0G1_FINE_OFFSETS = tuple(x / 1000 for x in range(-10, 11))
 _EF_COARSE_OFFSETS = tuple(x / 1000 for x in range(-60, 13, 4))
@@ -296,7 +297,7 @@ def calibrate_f0g1_drive(
         amplitude or `ge_rabi_frequency_ghz`.
     ge_rabi_frequency_ghz : float or None
         GE-equivalent Rabi frequency used to calculate the drive amplitude.
-        Defaults to 0.6 GHz when no amplitude is supplied. The calculated
+        Defaults to 1.0 GHz when no amplitude is supplied. The calculated
         amplitude is capped at 0.95 to leave room for the EF tone.
     reference_frequency_ghz : float or None
         Absolute RF reference for the coarse f0g1 sweep. Defaults to the
@@ -360,6 +361,7 @@ def calibrate_f0g1_drive(
         amplitude_name="f0g1_amplitude",
         amplitude=f0g1_amplitude,
         ge_rabi_frequency_ghz=ge_rabi_frequency_ghz,
+        default_ge_rabi_frequency_ghz=_DEFAULT_GE_RABI_FREQUENCY_GHZ,
         automatic_limit=0.95,
     )
     if amplitude >= 1:

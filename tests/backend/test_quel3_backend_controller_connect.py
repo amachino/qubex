@@ -12,14 +12,16 @@ from qubex.backend.quel3.instrument_cache import InstrumentCache
 from qubex.backend.quel3.interfaces.client import InstrumentInfoProtocol
 
 
-def _info(resource_id: str) -> InstrumentInfoProtocol:
+def _info(
+    resource_id: str, *, port_id: str = "unit-a:tx_p01", alias: str = "unit-a:Q00"
+) -> InstrumentInfoProtocol:
     return cast(
         InstrumentInfoProtocol,
         SimpleNamespace(
             id=resource_id,
-            port_id="unit-a:tx_p01",
+            port_id=port_id,
             definition=SimpleNamespace(
-                alias="unit-a:Q00",
+                alias=alias,
                 role="TRANSMITTER",
                 mode="FIXED_TIMELINE",
                 profile=SimpleNamespace(
@@ -276,6 +278,48 @@ def test_connect_warns_and_executes_last_duplicate_alias(
     assert any(record.levelname == "WARNING" for record in caplog.records)
     with pytest.raises(ValueError, match="Duplicate instrument alias"):
         controller.refresh_instrument_cache()
+
+
+def test_connect_keeps_newly_deployed_aliases_when_requested() -> None:
+    """Readback keeps deployed bindings and adds instruments on other aliases."""
+    deployed = _info("unit-a:deployed")
+    confirmed = _info("unit-a:deployed")
+    duplicate = _info("unit-b:stale", port_id="unit-b:tx_p02", alias="unit-b:Q00")
+    other = _info("unit-b:other", port_id="unit-b:tx_p03", alias="unit-b:Q01")
+    calls: list[object] = []
+    controller = Quel3BackendController(
+        connection_manager=cast(Any, _ConnectionManager(calls)),
+        resource_reader=cast(Any, _Reader(calls, (confirmed, duplicate, other))),
+    )
+    controller._instrument_cache.replace_all(instrument_infos=[deployed])  # noqa: SLF001
+
+    controller.connect(["unit-a", "unit-b"], keep_deployed_instruments=True)
+
+    assert controller.is_connected
+    instruments = controller.get_instrument_configuration().instruments
+    assert {item.alias: item.port_id for item in instruments} == {
+        "Q00": deployed.port_id,
+        "Q01": other.port_id,
+    }
+    assert controller._instrument_cache.get("Q00") is confirmed  # noqa: SLF001
+
+
+def test_connect_rejects_a_missing_deployed_binding_in_the_selected_units() -> None:
+    """A stale duplicate cannot replace a deployed instrument missing from readback."""
+    deployed = _info("unit-a:deployed")
+    duplicate = _info("unit-b:stale", port_id="unit-b:tx_p02", alias="unit-b:Q00")
+    calls: list[object] = []
+    controller = Quel3BackendController(
+        connection_manager=cast(Any, _ConnectionManager(calls)),
+        resource_reader=cast(Any, _Reader(calls, (duplicate,))),
+    )
+    controller._instrument_cache.replace_all(instrument_infos=[deployed])  # noqa: SLF001
+
+    with pytest.raises(ValueError, match=r"readback.*Q00"):
+        controller.connect(["unit-a", "unit-b"], keep_deployed_instruments=True)
+
+    assert not controller.is_connected
+    assert controller.get_instrument_configuration().instruments == ()
 
 
 def test_connect_with_empty_selection_clears_cache_without_reading() -> None:
