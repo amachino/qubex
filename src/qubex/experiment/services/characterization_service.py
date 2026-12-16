@@ -56,11 +56,16 @@ from .pulse_service import PulseService
 
 logger = logging.getLogger(__name__)
 _CHEVRON_RABI_AMPLITUDE_EPS = 1e-12
+
 # Candidate gates for removing unreliable per-detuning Rabi estimates.
 _DETUNED_RABI_PRUNING_R2_THRESHOLDS = (0.9, 0.8, 0.7, 0.6, 0.5, 0.3)
 _DETUNED_RABI_MIN_R2_IMPROVEMENT = 0.01
 _READOUT_FREQUENCY_MIN_FIT_R2 = 0.9
 _ReadoutFrequencyFitFunc = Literal["lorentzian", "double_lorentzian"]
+
+# Find Saturation point for Readout Amplitude
+_SATURATION_SMOOTH_WINDOW = 3
+_SATURATION_GRADIENT_THRESHOLD_RATIO = 0.10
 
 
 @dataclass(frozen=True)
@@ -292,6 +297,64 @@ def _is_low_quality_readout_frequency_fit(fit_result: Any) -> bool:
     except (TypeError, ValueError):
         return True
     return not np.isfinite(r2_value) or r2_value < _READOUT_FREQUENCY_MIN_FIT_R2
+
+
+def _moving_average(y: NDArray, window: int) -> NDArray:
+    """Compute a simple moving average with edge replication."""
+    y = np.asarray(y, dtype=np.float64)
+    n = y.size
+    if n == 0 or window <= 1:
+        return y.copy()
+    if window % 2 == 0:
+        window += 1
+    window = min(window, n if n % 2 == 1 else n - 1)
+    if window < 3:
+        return y.copy()
+    half = window // 2
+    padded = np.concatenate([np.full(half, y[0]), y, np.full(half, y[-1])])
+    kernel = np.ones(window, dtype=np.float64) / window
+    smoothed = np.convolve(padded, kernel, mode="valid")
+    return smoothed[:n]
+
+
+def _sanitize_fidelity_array(fid_arr: NDArray) -> NDArray:
+    """Linearly interpolate non-finite entries."""
+    fid_arr = np.asarray(fid_arr, dtype=np.float64)
+    finite = np.isfinite(fid_arr)
+    if finite.all():
+        return fid_arr
+    if np.count_nonzero(finite) < 2:
+        return fid_arr
+    idx = np.arange(fid_arr.size)
+    return np.interp(idx, idx[finite], fid_arr[finite])
+
+
+def _find_saturation_onset_index(
+    x: NDArray,
+    y: NDArray,
+    *,
+    smooth_window: int = _SATURATION_SMOOTH_WINDOW,
+    gradient_threshold_ratio: float = _SATURATION_GRADIENT_THRESHOLD_RATIO,
+) -> int:
+    """Return the index where the fidelity curve starts to saturate."""
+    x = np.asarray(x, dtype=np.float64).ravel()
+    y = np.asarray(y, dtype=np.float64).ravel()
+    n = y.size
+    if n < 3:
+        return int(np.argmax(y)) if n > 0 else 0
+
+    y_smooth = _moving_average(y, smooth_window)
+    grad = np.gradient(y_smooth, x) if x.size == n else np.gradient(y_smooth)
+    max_grad = float(np.max(grad))
+    if not np.isfinite(max_grad) or max_grad <= 0:
+        return int(np.argmax(y))
+
+    threshold = gradient_threshold_ratio * max_grad
+    max_grad_idx = int(np.argmax(grad))
+    for i in range(max_grad_idx + 1, n):
+        if grad[i] < threshold:
+            return i
+    return int(np.argmax(y))
 
 
 def _estimate_readout_lorentzian_width(
@@ -4508,11 +4571,32 @@ class CharacterizationService:
                 fid_per_state.append(correct / len(iq))
             fidelities.append(float(np.mean(fid_per_state)))
 
-        fid_arr = np.array(fidelities)
-        fid_peak = float(fid_arr.max())
-        plateau_mask = fid_arr >= fid_peak * fidelity_ratio
-        best_idx = int(np.where(plateau_mask)[0][0])
-        optimal_amplitude = float(amplitude_range[best_idx])
+        fid_arr = _sanitize_fidelity_array(np.array(fidelities))
+        finite_mask = np.isfinite(fid_arr)
+
+        if not finite_mask.any() or np.count_nonzero(finite_mask) < 3:
+            # Not enough finite points: safe fallback (no crash).
+            optimal_amplitude = float("nan")
+            best_idx = 0
+            fid_peak = float("nan")
+            saturation_idx = 0
+        else:
+            saturation_idx = _find_saturation_onset_index(amplitude_range, fid_arr)
+            upper = max(saturation_idx, 1)
+            fid_peak = float(fid_arr[: upper + 1].max())
+            if not np.isfinite(fid_peak) or fid_peak <= 0:
+                # Monotone decreasing / invalid peak: use global argmax.
+                best_idx = int(np.argmax(fid_arr))
+            else:
+                mask = fid_arr[: upper + 1] >= fid_peak * fidelity_ratio
+                if not mask.any():
+                    # Retry on the full range.
+                    fid_peak = float(fid_arr.max())
+                    mask = fid_arr >= fid_peak * fidelity_ratio
+                best_idx = (
+                    int(np.where(mask)[0][0]) if mask.any() else int(np.argmax(fid_arr))
+                )
+            optimal_amplitude = float(amplitude_range[best_idx])
 
         fig = viz.make_figure(width=600, height=300)
         fig.add_scatter(
@@ -4521,22 +4605,35 @@ class CharacterizationService:
             name="Readout fidelity",
             mode="lines+markers",
         )
-        fig.add_vline(
-            x=optimal_amplitude,
-            line_width=2,
-            line_color="red",
-            opacity=0.6,
-        )
+        if np.isfinite(optimal_amplitude):
+            fig.add_vline(
+                x=optimal_amplitude,
+                line_width=2,
+                line_color="red",
+                opacity=0.6,
+            )
+            fig.add_vline(
+                x=float(amplitude_range[saturation_idx]),
+                line_width=1,
+                line_color="orange",
+                line_dash="dash",
+                opacity=0.8,
+                annotation_text="saturation onset",
+                annotation_position="top left",
+            )
+            annotation_text = (
+                f"amp_opt: {optimal_amplitude:.4f}<br>"
+                f"fidelity: {fid_arr[best_idx]:.4f}<br>"
+                f"peak: {fid_peak:.4f}"
+            )
+        else:
+            annotation_text = "amp_opt: NaN (invalid fidelity data)"
         fig.add_annotation(
             xref="paper",
             yref="paper",
             x=0.95,
             y=0.95,
-            text=(
-                f"amp_opt: {optimal_amplitude:.4f}<br>"
-                f"fidelity: {fid_arr[best_idx]:.4f}<br>"
-                f"peak: {fid_peak:.4f}"
-            ),
+            text=annotation_text,
             showarrow=False,
             bgcolor="rgba(255, 255, 255, 0.8)",
         )
@@ -4548,23 +4645,29 @@ class CharacterizationService:
 
         figures: dict[str, Any] = {"readout_fidelity": fig}
 
-        classifier_result = self._measurement_service.build_classifier(
-            targets=target,
-            readout_amplitudes={target: optimal_amplitude},
-            n_shots=shots,
-            shot_interval=interval,
-            plot=plot,
-        )
-        if classifier_result.figures is not None:
-            figures.update(classifier_result.figures)
+        classifier_result = None
+        if np.isfinite(optimal_amplitude):
+            classifier_result = self._measurement_service.build_classifier(
+                targets=target,
+                readout_amplitudes={target: optimal_amplitude},
+                n_shots=shots,
+                shot_interval=interval,
+                plot=plot,
+            )
+            if classifier_result.figures is not None:
+                figures.update(classifier_result.figures)
 
         if plot:
             fig.show()
-            print(
-                f"amp_opt: {optimal_amplitude:.4f}  "
-                f"readout_fidelity: {fid_arr[best_idx]:.4f}  "
-                f"peak: {fid_peak:.4f}"
-            )
+            if np.isfinite(optimal_amplitude):
+                print(
+                    f"amp_opt: {optimal_amplitude:.4f}  "
+                    f"readout_fidelity: {fid_arr[best_idx]:.4f}  "
+                    f"peak: {fid_peak:.4f}  "
+                    f"saturation_idx: {saturation_idx}"
+                )
+            else:
+                print(f"amp_opt: NaN (invalid fidelity data) for {target}")
 
         if save_image:
             viz.save_figure(
@@ -4579,6 +4682,7 @@ class CharacterizationService:
                 "optimal_amplitude": optimal_amplitude,
                 "amplitude_range": amplitude_range,
                 "readout_fidelity": fid_arr,
+                "saturation_index": saturation_idx,
                 "classifier_result": classifier_result,
             },
             figure=fig,
