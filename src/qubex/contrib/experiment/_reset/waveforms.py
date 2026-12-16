@@ -42,6 +42,19 @@ class _ResetTone:
     detuning_ghz: float = 0.0
 
 
+def _drive_pulse(
+    duration: float, ramp: float, sampling_period: float, *, amplitude: float = 1.0
+) -> FlatTop:
+    """Build the envelope used by the reset drive."""
+    return FlatTop(
+        duration=duration,
+        tau=ramp,
+        amplitude=amplitude,
+        type="RaisedCosine",
+        sampling_period=sampling_period,
+    )
+
+
 def _build_drive_block(
     tones: Sequence[_ResetTone],
     *,
@@ -60,12 +73,11 @@ def _build_drive_block(
             if drive:
                 schedule.add(
                     tone.label,
-                    FlatTop(
-                        duration=drive,
-                        tau=ramp,
+                    _drive_pulse(
+                        drive,
+                        ramp,
+                        sampling_period,
                         amplitude=tone.amplitude,
-                        type="RaisedCosine",
-                        sampling_period=sampling_period,
                     ).detuned(tone.detuning_ghz),
                 )
             if wait:

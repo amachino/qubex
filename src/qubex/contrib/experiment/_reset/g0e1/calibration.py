@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -15,7 +14,6 @@ from qubex.backend.quel1 import Quel1BackendController
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentSpec
 from qubex.contrib.experiment._reset.calibration import (
-    _DEFAULT_DECAY_FACTORS,
     _DEFAULT_N_SHOTS,
     _CalibrationAcquisition,
     _decay_factors,
@@ -57,8 +55,8 @@ from .pulses import (
     _validate_quel1_carrier,
 )
 
-_G0E1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-50, 11, 6))
-_G0E1_FINE_OFFSETS = tuple(x / 1000 for x in range(-5, 6))
+_G0E1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-80, 11, 6))
+_G0E1_FINE_OFFSETS = tuple(x / 1000 for x in range(-6, 7, 1))
 _E_POPULATION = 1
 _SWEEP_GROUPS = {
     "g0e1_frequency": ("g0e1_coarse", "g0e1_fine"),
@@ -120,7 +118,7 @@ def _measure_decay(
     run: _CalibrationAcquisition,
     tone: _ResetTone,
     fine_duration: float,
-    factors: NDArray[np.float64],
+    factors: NDArray[np.float64] | None,
 ) -> float:
     """Measure the growth of the e population at the selected carrier."""
     stage = "g0e1_decay"
@@ -152,8 +150,8 @@ def calibrate_g0e1_reset(
     g0e1_coarse_duration_ns: float = 512,
     g0e1_fine_offsets_ghz: ArrayLike = _G0E1_FINE_OFFSETS,
     g0e1_fine_target_population: float = 0.5,
-    g0e1_fine_duration_bounds_ns: tuple[float, float] = (128, 2048),
-    g0e1_decay_duration_factors: ArrayLike = _DEFAULT_DECAY_FACTORS,
+    g0e1_fine_duration_bounds_ns: tuple[float, float] | None = None,
+    g0e1_decay_duration_factors: ArrayLike | None = None,
     calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
     calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
@@ -174,21 +172,24 @@ def calibrate_g0e1_reset(
     g0e1_amplitude : float, optional
         Fixed normalized drive amplitude in (0, 1]. Defaults to 1.
     drive_duration_factor : float, optional
-        Saved drive duration in units of the fitted time constant. Defaults to 10.
+        Target effective drive time in units of the fitted time constant.
+        Defaults to 10. The saved pulse length includes the ramp correction.
     ramp_duration_ns, wait_duration_ns : float, optional
         Time of each ramp and the post-drive wait in ns.
     g0e1_coarse_offsets_ghz, g0e1_fine_offsets_ghz : array_like, optional
         Offsets from the configured or estimated carrier and from the coarse peak.
-        Fine offsets default to ±5 MHz in 1 MHz steps.
+        Coarse offsets default to -80 to +10 MHz in 6 MHz steps. Fine offsets
+        default to ±6 MHz in 1 MHz steps.
     g0e1_coarse_duration_ns : float, optional
         Coarse pulse duration in ns, including both ramps.
-    g0e1_fine_target_population, g0e1_fine_duration_bounds_ns : float, tuple, optional
+    g0e1_fine_target_population, g0e1_fine_duration_bounds_ns : float, tuple or None, optional
         Target transfer fraction above the coarse background and bounds on the
-        fine pulse duration in ns.
-    g0e1_decay_duration_factors : array_like, optional
+        fine pulse duration in ns. By default the bounds are two ramps and 2048 ns.
+    g0e1_decay_duration_factors : array_like or None, optional
         Multipliers of the fine duration. Zero measures a drive-off reference
         with the same post-drive wait. The fit uses at least four distinct
-        positive durations on the sample grid.
+        positive durations on the sample grid. The default grid adds a point
+        at three times the fine duration if needed.
     calibration : Mapping[str, GefPopulationCalibration] | None, optional
         Reusable GEF calibration keyed by qubit. When omitted, calibrate once.
     n_shots, calibration_n_shots : int, optional
@@ -221,9 +222,6 @@ def calibrate_g0e1_reset(
         raise ValueError("g0e1_fine_target_population must be between zero and one.")
     coarse_offsets = _grid("g0e1_coarse_offsets_ghz", g0e1_coarse_offsets_ghz)
     fine_offsets = _grid("g0e1_fine_offsets_ghz", g0e1_fine_offsets_ghz, 5)
-    bounds = _grid("g0e1_fine_duration_bounds_ns", g0e1_fine_duration_bounds_ns, 2)
-    if bounds.size != 2 or bounds[0] <= 0:
-        raise ValueError("Fine duration bounds must contain two positive values.")
     factors = _decay_factors("g0e1_decay_duration_factors", g0e1_decay_duration_factors)
 
     backend, ge, reset_label = _configured_reset_target(exp, target)
@@ -236,6 +234,7 @@ def calibrate_g0e1_reset(
         target,
         sampling_period=exp.measurement.sampling_period,
         ramp_duration_ns=ramp_duration_ns,
+        rate_power=4,
         wait_duration_ns=wait_duration_ns,
         calibration=calibration,
         n_shots=n_shots,
@@ -250,7 +249,9 @@ def calibrate_g0e1_reset(
     )
     if coarse_duration < 2 * run.ramp:
         raise ValueError("g0e1_coarse_duration_ns must allow for both ramps.")
-    lower, upper = run.fine_duration_bounds(bounds)
+    fine_bounds = run.fine_duration_bounds(
+        "g0e1_fine_duration_bounds_ns", g0e1_fine_duration_bounds_ns
+    )
 
     system = exp.experiment_system
     registered = system.gen_targets.get(reset_label)
@@ -291,13 +292,9 @@ def calibrate_g0e1_reset(
         baseline = float(excited.min())
         # Estimate the duration for the requested transfer fraction above the background.
         transferred = (excited[peak] - baseline) / (1 - baseline)
-        epsilon = np.finfo(float).eps
-        estimate = (
-            coarse_duration
-            * math.log1p(-fine_target)
-            / math.log1p(-float(np.clip(transferred, epsilon, 1 - epsilon)))
+        duration = run.estimate_fine_duration(
+            coarse_duration, transferred, fine_target, fine_bounds
         )
-        duration = run.duration(float(np.clip(estimate, lower, upper)))
         stage = "g0e1_fine"
         fine = _frequency_sweep(
             run, stage, tone, resource, period, coarse.x[peak] + fine_offsets, duration
@@ -316,7 +313,7 @@ def calibrate_g0e1_reset(
         parameters = _ResetParameters(
             g0e1_frequency_ghz=frequency,
             g0e1_amplitude=amplitude,
-            drive_duration_ns=run.duration(drive_factor * tau),
+            drive_duration_ns=run.duration_for_effective_time(drive_factor * tau),
             ramp_duration_ns=run.ramp,
             wait_duration_ns=run.wait,
             calibrated_at=datetime.now(timezone.utc).isoformat(),

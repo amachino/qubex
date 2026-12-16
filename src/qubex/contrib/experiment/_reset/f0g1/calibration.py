@@ -14,7 +14,6 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import curve_fit
 
 from qubex.contrib.experiment._reset.calibration import (
-    _DEFAULT_DECAY_FACTORS,
     _DEFAULT_N_SHOTS,
     _CalibrationAcquisition,
     _decay_factors,
@@ -113,6 +112,7 @@ class _CalibrationRun(_CalibrationAcquisition):
             target,
             sampling_period=exp.ctx.measurement.sampling_period,
             ramp_duration_ns=ramp_duration_ns,
+            rate_power=2,
             wait_duration_ns=wait_duration_ns,
             calibration=calibration,
             n_shots=n_shots,
@@ -221,14 +221,9 @@ def _find_f0g1_frequency(
     )
     peak = _peak_index(coarse, 0, "f0g1_coarse")
     ground = float(coarse.populations[peak, 0])
-    # Clip the population only for evaluating the logarithm at 0 or 1.
-    epsilon = np.finfo(float).eps
-    estimate = (
-        coarse_duration
-        * math.log1p(-target_population)
-        / math.log1p(-float(np.clip(ground, epsilon, 1 - epsilon)))
+    duration = run.estimate_fine_duration(
+        coarse_duration, ground, target_population, duration_bounds
     )
-    duration = run.duration(float(np.clip(estimate, *duration_bounds)))
     fine = run.frequency_sweep(
         "f0g1_fine", "f", (), tone, coarse.x[peak] + fine_offsets, duration
     )
@@ -241,7 +236,7 @@ def _measure_f0g1_decay(
     run: _CalibrationRun,
     tone: _ResetTone,
     duration: float,
-    factors: NDArray[np.float64],
+    factors: NDArray[np.float64] | None,
 ) -> float:
     """Resolve the population time constant at the selected f0g1 frequency."""
     stage = "f0g1_decay"
@@ -271,8 +266,8 @@ def calibrate_f0g1_drive(
     f0g1_coarse_duration_ns: float = 512,
     f0g1_fine_offsets_ghz: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
-    f0g1_fine_duration_bounds_ns: tuple[float, float] = (128, 2048),
-    f0g1_decay_duration_factors: ArrayLike = _DEFAULT_DECAY_FACTORS,
+    f0g1_fine_duration_bounds_ns: tuple[float, float] | None = None,
+    f0g1_decay_duration_factors: ArrayLike | None = None,
     calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
     calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
@@ -298,12 +293,14 @@ def calibrate_f0g1_drive(
         Offsets relative to the seed and to the coarse peak, respectively.
     f0g1_coarse_duration_ns : float
         Coarse pulse duration including the ramps.
-    f0g1_fine_target_population, f0g1_fine_duration_bounds_ns : float, tuple
+    f0g1_fine_target_population, f0g1_fine_duration_bounds_ns : float, tuple or None
         Desired ground population and allowed interval for fine pulse duration.
-    f0g1_decay_duration_factors : array_like
+        By default the bounds are two ramps and 2048 ns.
+    f0g1_decay_duration_factors : array_like or None
         Multipliers of the fine duration. Zero measures a drive-off reference
         with the same post-drive wait. The fit uses at least four distinct
-        positive durations on the sample grid.
+        positive durations on the sample grid. The default grid adds a point
+        at three times the fine duration if needed.
     calibration : Mapping | None
         Optional reusable GEF calibration keyed by qubit.
     n_shots, calibration_n_shots : int
@@ -332,9 +329,6 @@ def calibrate_f0g1_drive(
         raise ValueError("f0g1_fine_target_population must be between zero and one.")
     coarse_offsets = _grid("f0g1_coarse_offsets_ghz", f0g1_coarse_offsets_ghz)
     fine_offsets = _grid("f0g1_fine_offsets_ghz", f0g1_fine_offsets_ghz, 5)
-    bounds = _grid("f0g1_fine_duration_bounds_ns", f0g1_fine_duration_bounds_ns, 2)
-    if bounds.size != 2 or bounds[0] <= 0:
-        raise ValueError("Fine duration bounds must contain two positive values.")
     factors = _decay_factors("f0g1_decay_duration_factors", f0g1_decay_duration_factors)
 
     _validate_diagnostic_carriers(exp, [target], extra_channels=(f"{target}-f0g1",))
@@ -356,7 +350,9 @@ def calibrate_f0g1_drive(
     )
     if coarse_duration < 2 * run.ramp:
         raise ValueError("f0g1_coarse_duration_ns must allow for both ramps.")
-    fine_bounds = run.fine_duration_bounds(bounds)
+    fine_bounds = run.fine_duration_bounds(
+        "f0g1_fine_duration_bounds_ns", f0g1_fine_duration_bounds_ns
+    )
     ge = exp.targets[exp.ctx.resolve_ge_label(target)].frequency
     ef = exp.targets[exp.ctx.resolve_ef_label(target)].frequency
     resonator = reset_resonator_frequency_ghz
@@ -518,8 +514,8 @@ def calibrate_f0g1_reset(
     f0g1_coarse_duration_ns: float = 512,
     f0g1_fine_offsets_ghz: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
-    f0g1_fine_duration_bounds_ns: tuple[float, float] = (128, 2048),
-    f0g1_decay_duration_factors: ArrayLike = _DEFAULT_DECAY_FACTORS,
+    f0g1_fine_duration_bounds_ns: tuple[float, float] | None = None,
+    f0g1_decay_duration_factors: ArrayLike | None = None,
     ef_reset_rabi_scale: float = 1.0,
     ef_coarse_rabi_frequency_ghz: float = 0.004,
     ef_coarse_offsets_ghz: ArrayLike = _EF_COARSE_OFFSETS,
@@ -547,7 +543,11 @@ def calibrate_f0g1_reset(
         Resume at ef using a successful single-tone result, including its
         ramp, wait and GEF calibration.
     drive_duration_factor : float
-        Saved drive duration in units of the fitted single-tone decay time.
+        Target effective drive time in units of the fitted single-tone decay time.
+        The saved pulse length includes the ramp correction.
+    f0g1_fine_duration_bounds_ns : tuple or None
+        Bounds on the single-tone fine pulse duration. Defaults to two ramps
+        and 2048 ns.
     ef_reset_rabi_scale : float
         Multiplier of `1 / (4 * pi * tau_fg_ns)` for the production ef Rabi frequency.
     ef_coarse_rabi_frequency_ghz : float
@@ -683,7 +683,7 @@ def calibrate_f0g1_reset(
                 f0g1_frequency_ghz=drive.frequency_ghz,
                 ef_reset_amplitude=amplitudes["reset_applied"],
                 ef_reset_frequency_ghz=ef_frequency,
-                drive_duration_ns=run.duration(drive_factor * tau),
+                drive_duration_ns=run.duration_for_effective_time(drive_factor * tau),
                 ramp_duration_ns=run.ramp,
                 wait_duration_ns=run.wait,
                 calibrated_at=datetime.now(timezone.utc).isoformat(),

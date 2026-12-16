@@ -47,6 +47,8 @@ logger = logging.getLogger(__name__)
 
 # Limit combined FNCO and waveform offsets, independently of the AWG bandwidth.
 _MAX_IF_OFFSET_HZ = 800_000_000
+# Cover the default coarse scan and the fine scan around any interior peak.
+_DEFAULT_SWEEP_OFFSETS_GHZ = (-0.080, 0.010)
 
 
 @dataclass(frozen=True)
@@ -65,7 +67,7 @@ def configure_g0e1_reset(
     targets: str | Collection[str],
     *,
     frequencies_ghz: Mapping[str, float] | None = None,
-    sweep_half_width_ghz: float = 0.06,
+    sweep_half_width_ghz: float | None = None,
     path: Path | str | None = None,
     exclude: str | Collection[str] | None = None,
     confirm: bool = True,
@@ -90,8 +92,9 @@ def configure_g0e1_reset(
     frequencies_ghz : Mapping[str, float] or None, optional
         Absolute RF center overrides. Other targets use the saved frequency
         or half the sum of the GE and resonator frequencies.
-    sweep_half_width_ghz : float, optional
-        Reserved sweep range on each side of the g0e1 center. Defaults to 0.06.
+    sweep_half_width_ghz : float or None, optional
+        Reserve this width on each side of the g0e1 center. When omitted,
+        reserve a fixed range of −80 to +10 MHz relative to the g0e1 center.
     path : Path or str or None, optional
         Saved calibration file. Defaults to `.calibration/<system_id>/g0e1_reset.yaml`.
     exclude : str or Collection[str] or None, optional
@@ -132,9 +135,13 @@ def configure_g0e1_reset(
     unknown = set(labels) - set(exp.qubit_labels)
     if unknown:
         raise ValueError(f"Inactive g0e1 target(s): {', '.join(sorted(unknown))}.")
-    sweep_half_width_hz = sweep_half_width_ghz * 1e9
-    if not math.isfinite(sweep_half_width_hz) or sweep_half_width_hz < 0:
-        raise ValueError("sweep_half_width_ghz must be finite and nonnegative.")
+    if sweep_half_width_ghz is None:
+        low_offset, high_offset = _DEFAULT_SWEEP_OFFSETS_GHZ
+    else:
+        if not math.isfinite(sweep_half_width_ghz) or sweep_half_width_ghz < 0:
+            raise ValueError("sweep_half_width_ghz must be finite and nonnegative.")
+        low_offset, high_offset = -sweep_half_width_ghz, sweep_half_width_ghz
+    sweep_offsets_hz = (low_offset * 1e9, high_offset * 1e9)
     overrides = dict(frequencies_ghz or {})
     if set(overrides) - set(labels):
         raise ValueError("g0e1 frequency overrides must refer to selected targets.")
@@ -154,7 +161,7 @@ def configure_g0e1_reset(
     loader = _load_standard_configuration(exp, excluded=excluded)
     system = loader.get_experiment_system()
     plans, report = _plan_layouts(
-        system, labels, saved | overrides, sweep_half_width_hz, current.cr_targets
+        system, labels, saved | overrides, sweep_offsets_hz, current.cr_targets
     )
     if confirm:
         changes = "\n".join(
@@ -300,7 +307,7 @@ def _plan_layouts(
     system: ExperimentSystem,
     labels: Sequence[str],
     frequencies: Mapping[str, float],
-    sweep_half_width_hz: float,
+    sweep_offsets_hz: tuple[float, float],
     previous_cr: Sequence[Target],
 ) -> tuple[
     dict[str, tuple[float, ControlMixingConfig]], dict[str, G0E1PortConfiguration]
@@ -344,7 +351,7 @@ def _plan_layouts(
             )
         }
         config = _plan_control_port(
-            system, label, frequency, sweep_half_width_hz, cr, standard_cr
+            system, label, frequency, sweep_offsets_hz, cr, standard_cr
         )
         plans[label] = frequency, config
         channels = {
@@ -404,7 +411,7 @@ def _plan_control_port(
     system: ExperimentSystem,
     label: str,
     frequency_ghz: float,
-    sweep_half_width_hz: float,
+    sweep_offsets_hz: tuple[float, float],
     cr_frequencies: Mapping[str, float],
     standard_cr: set[str],
 ) -> ControlMixingConfig:
@@ -415,7 +422,8 @@ def _plan_control_port(
     ef = _frequency_hz(qubit.control_frequency_ef, f"EF frequency for {label}")
     reset = _frequency_hz(frequency_ghz, f"g0e1 frequency for {label}")
     ge_low, ge_high = sorted((ge, ef))
-    reset_low, reset_high = reset - sweep_half_width_hz, reset + sweep_half_width_hz
+    reset_low = reset + sweep_offsets_hz[0]
+    reset_high = reset + sweep_offsets_hz[1]
     lower, upper = min(ge_low, reset_low), max(ge_high, reset_high)
     if reset_low <= 0 or not math.isfinite(reset_high):
         raise ValueError(f"Invalid g0e1 sweep range for {label}.")

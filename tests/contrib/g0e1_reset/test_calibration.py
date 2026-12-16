@@ -70,15 +70,20 @@ def _gef_result(sequences, e_population, calibration):
 
 
 @pytest.mark.parametrize(
-    ("fine_bounds", "tau", "saved_duration", "decay_points"),
-    [((128, 2048), 185.013, 1850.4, 6), ((38.7, 38.8), 55.013, 550.4, 5)],
-    ids=["default-bounds", "single-sample-grid-point"],
+    ("fine_options", "fine_duration", "tau", "saved_duration", "decay_points"),
+    [
+        ({"g0e1_fine_duration_bounds_ns": (128, 2048)}, 286, 185.013, 1873.6, 6),
+        ({"g0e1_fine_duration_bounds_ns": (38.7, 38.8)}, 38.8, 55.013, 573.6, 5),
+        ({"g0e1_coarse_duration_ns": 32}, 32, 28.013, 303.6, 5),
+    ],
+    ids=["explicit-bounds", "single-sample-grid-point", "default-two-ramps"],
 )
 def test_calibration_saves_frequency_and_ten_decay_times(
     calibration_session,
     save_reset_settings,
     monkeypatch,
-    fine_bounds,
+    fine_options,
+    fine_duration,
     tau,
     saved_duration,
     decay_points,
@@ -106,9 +111,9 @@ def test_calibration_saves_frequency_and_ten_decay_times(
                 schedule.get_frequency("Q00-g0e1") == 5.6 for schedule in schedules
             )
             expected = (
-                5.6 + np.arange(-50, 11, 6) / 1000
+                5.6 + np.arange(-80, 11, 6) / 1000
                 if index == 0
-                else 5.592 + np.arange(-5, 6) / 1000
+                else 5.592 + np.arange(-6, 7) / 1000
             )
             samples = np.stack(
                 [
@@ -134,17 +139,22 @@ def test_calibration_saves_frequency_and_ten_decay_times(
         exp,
         "Q00",
         path=path,
-        g0e1_fine_duration_bounds_ns=fine_bounds,
+        **fine_options,
         plot=False,
         enable_tqdm=False,
     )
 
     assert exp.policy == "required"
     exp.register_custom_target.assert_called_once()
-    assert [len(batch) for batch in batches] == [11, 11, decay_points]
+    assert [len(batch) for batch in batches] == [16, 13, decay_points]
     assert result.data["success"] is True
     assert result.data["tau_ge_ns"] == pytest.approx(tau)
     decay = result.data["sweeps"]["g0e1_decay"]
+    assert result.data["sweeps"]["g0e1_fine"].drive_duration_ns == pytest.approx(
+        fine_duration
+    )
+    if fine_duration == 32:
+        np.testing.assert_allclose(decay.x, [0, 32, 64, 96, 128])
     figure = result.get_figure("g0e1_decay")
     traces = figure.to_dict()["data"]
     assert figure.layout.width == 600

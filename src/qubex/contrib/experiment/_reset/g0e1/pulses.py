@@ -298,9 +298,11 @@ def _validate_quel1_carrier(target: Target, frequency_ghz: float) -> None:
     """Check a carrier against the configured QuEL-1 AWG and IF bands."""
     carrier_hz = _frequency_hz(frequency_ghz, target.label)
     channel = target.channel
+    # The planner uses Hz, while the sweep adds its offsets in GHz before conversion.
+    roundoff_hz = 4 * math.ulp(carrier_hz)
     if (
-        abs(carrier_hz - channel.fine_frequency) > AWG_SAFE_MAX_HZ
-        or abs(carrier_hz - channel.coarse_frequency) > _MAX_IF_OFFSET_HZ
+        abs(carrier_hz - channel.fine_frequency) > AWG_SAFE_MAX_HZ + roundoff_hz
+        or abs(carrier_hz - channel.coarse_frequency) > _MAX_IF_OFFSET_HZ + roundoff_hz
     ):
         raise ValueError(
             f"{target.label!r} at {frequency_ghz:g} GHz is outside the configured band. "

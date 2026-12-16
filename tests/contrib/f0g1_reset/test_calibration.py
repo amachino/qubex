@@ -58,6 +58,7 @@ def session(monkeypatch):
     state = SimpleNamespace(
         batches=[],
         no_ef_peak=False,
+        f0g1_tau=480,
         maximum_rabi_ghz=0.5,
         ef_coarse_center=3.7890,
     )
@@ -144,7 +145,7 @@ def session(monkeypatch):
                 pg, pe = 0.02 + 0.75 * peak, 0.93 - 0.78 * peak
             else:
                 peak = np.exp(-0.5 * ((f - 1.6633) / 0.015) ** 2)
-                pg = 0.02 + 0.90 * (1 - np.exp(-t / 480)) * peak
+                pg = 0.02 + 0.90 * (1 - np.exp(-t / state.f0g1_tau)) * peak
                 if t == 0 and progress_label == "f0g1 decay":
                     pg = 0.12
                 pe = 0.02
@@ -215,7 +216,9 @@ def test_full_calibration_saves_a_reusable_reset(session, monkeypatch, tmp_path)
     assert saved["f0g1_frequency_ghz"] == pytest.approx(1.6633, abs=0.00015)
     assert saved["ef_reset_frequency_ghz"] == pytest.approx(3.7886, abs=0.00006)
     assert saved["ef_reset_amplitude"] == pytest.approx(1 / (4 * np.pi * 480 * 0.5))
-    assert saved["drive_duration_ns"] == pytest.approx(9600, abs=0.4)
+    assert saved["drive_duration_ns"] == pytest.approx(9620, abs=0.4)
+    drive = result.data["f0g1_calibration"]
+    assert drive.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(384.4)
     assert saved["calibrated_at"].endswith("+00:00")
     assert prepare_f0g1_reset(session.exp, "Q064").is_valid()
     first_sweep = list(batches[0][1].values())
@@ -339,13 +342,32 @@ def test_decay_requires_four_distinct_positive_durations(session):
     ]
 
 
-def test_fine_duration_rounding_respects_user_bounds(session):
+@pytest.mark.parametrize(
+    ("upper_bound", "expected_duration"), [(200.1, 200.0), (199.99999998, 199.6)]
+)
+def test_fine_duration_rounding_respects_user_bounds(
+    session, upper_bound, expected_duration
+):
     """The fine acquisition stays below an upper bound between samples."""
     result = calibrate_f0g1_drive(
-        session.exp, "Q064", f0g1_fine_duration_bounds_ns=(128, 200.1), plot=False
+        session.exp, "Q064", f0g1_fine_duration_bounds_ns=(128, upper_bound), plot=False
     )
 
-    assert result.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(200.0)
+    assert result.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(
+        expected_duration
+    )
+
+
+def test_default_fine_duration_can_reach_two_ramps(session):
+    """A short fine pulse still leaves enough driven points for the decay fit."""
+    session.state.f0g1_tau = 28
+    result = calibrate_f0g1_drive(
+        session.exp, "Q064", f0g1_coarse_duration_ns=32, plot=False
+    )
+
+    assert result.success
+    assert result.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(32)
+    np.testing.assert_allclose(result.sweeps["f0g1_decay"].x, [0, 32, 64, 96, 128])
 
 
 def test_impossible_fine_duration_bounds_fail_before_measuring(session):

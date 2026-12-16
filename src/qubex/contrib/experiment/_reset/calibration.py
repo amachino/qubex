@@ -13,7 +13,6 @@ import plotly.graph_objects as go
 from numpy.typing import ArrayLike, NDArray
 from plotly.subplots import make_subplots
 from qxpulse import PulseSchedule
-from qxpulse.waveform import floor_to_sampling_period
 from qxvisualizer import DEFAULT_WIDTH
 from scipy.optimize import curve_fit
 
@@ -29,7 +28,7 @@ from qubex.contrib.experiment.gef_population_estimation import (
 )
 from qubex.experiment import Experiment
 
-from .waveforms import _grid_duration
+from .waveforms import _drive_pulse, _grid_duration
 
 _DEFAULT_N_SHOTS = 2048
 _DEFAULT_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
@@ -75,8 +74,10 @@ def _grid(name: str, values: ArrayLike, minimum_size: int = 3) -> NDArray[np.flo
     return grid
 
 
-def _decay_factors(name: str, values: ArrayLike) -> NDArray[np.float64]:
+def _decay_factors(name: str, values: ArrayLike | None) -> NDArray[np.float64] | None:
     """Validate the driven points before starting the frequency sweeps."""
+    if values is None:
+        return None
     factors = _grid(name, values, _MIN_DRIVEN_POINTS)
     if factors[0] < 0 or np.count_nonzero(factors > 0) < _MIN_DRIVEN_POINTS:
         raise ValueError(
@@ -85,13 +86,14 @@ def _decay_factors(name: str, values: ArrayLike) -> NDArray[np.float64]:
     return factors
 
 
-def _ceil_duration(duration: float, period: float) -> float:
-    """Round a derived duration upward, preserving values already on the grid."""
+def _round_duration(duration: float, period: float, *, round_up: bool) -> float:
+    """Round a duration in the requested direction, allowing grid roundoff."""
     samples = duration / period
     nearest = round(samples)
     if math.isclose(samples, nearest, rel_tol=0, abs_tol=1e-8):
         return nearest * period
-    return math.ceil(samples) * period
+    count = math.ceil(samples) if round_up else math.floor(samples)
+    return count * period
 
 
 class _CalibrationAcquisition:
@@ -104,6 +106,7 @@ class _CalibrationAcquisition:
         *,
         sampling_period: float,
         ramp_duration_ns: float,
+        rate_power: int,
         wait_duration_ns: float,
         calibration: Mapping[str, GefPopulationCalibration] | None,
         n_shots: int,
@@ -124,6 +127,13 @@ class _CalibrationAcquisition:
         self.wait = _grid_duration("wait_duration_ns", wait_duration_ns, self.period)
         if self.ramp == 0 or wait_duration_ns < 0:
             raise ValueError("A reset requires a positive ramp and nonnegative wait.")
+        # The flat section contributes its full length, so only sample the two ramps.
+        ramp_pair_duration = 2 * self.ramp
+        envelope = _drive_pulse(ramp_pair_duration, self.ramp, self.period).values
+        effective_ramp_duration = self.period * float(
+            np.sum(np.abs(envelope) ** rate_power)
+        )
+        self._ramp_duration_loss = ramp_pair_duration - effective_ramp_duration
         if calibration is not None:
             _validate_calibration([target], calibration)
         self.calibration = calibration
@@ -143,16 +153,45 @@ class _CalibrationAcquisition:
 
     def duration(self, value: float) -> float:
         """Make room for both ramps and align a derived duration to the backend grid."""
-        return _ceil_duration(max(2 * self.ramp, value), self.period)
+        return _round_duration(max(2 * self.ramp, value), self.period, round_up=True)
 
-    def fine_duration_bounds(self, bounds: NDArray[np.float64]) -> tuple[float, float]:
-        """Find valid fine pulse durations on the sampling grid within the bounds."""
-        lower = self.duration(float(bounds[0]))
-        upper = _grid_duration(
-            "fine duration upper bound",
-            floor_to_sampling_period(float(bounds[1]), self.period),
-            self.period,
+    def duration_for_effective_time(self, effective_duration: float) -> float:
+        """Convert a full-amplitude drive time to a sampled pulse with ramps."""
+        return self.duration(effective_duration + self._ramp_duration_loss)
+
+    def estimate_fine_duration(
+        self,
+        coarse_duration: float,
+        coarse_population: float,
+        target_population: float,
+        bounds: tuple[float, float],
+    ) -> float:
+        """Estimate the fine pulse length from the coarse transfer and ramp loss."""
+        # Keep the coarse transfer away from the logarithm's endpoints.
+        epsilon = np.finfo(float).eps
+        observed = float(np.clip(coarse_population, epsilon, 1 - epsilon))
+        effective_coarse = coarse_duration - self._ramp_duration_loss
+        effective_fine = (
+            effective_coarse * math.log1p(-target_population) / math.log1p(-observed)
         )
+        duration = self.duration_for_effective_time(effective_fine)
+        return float(np.clip(duration, *bounds))
+
+    def fine_duration_bounds(
+        self, name: str, bounds: tuple[float, float] | None
+    ) -> tuple[float, float]:
+        """Find valid fine pulse durations on the sampling grid within the bounds."""
+        if bounds is None:
+            minimum, maximum = 2 * self.ramp, 2048.0
+        else:
+            values = _grid(name, bounds, 2)
+            if values.size != 2 or values[0] <= 0:
+                raise ValueError(
+                    "Fine duration bounds must contain two positive values."
+                )
+            minimum, maximum = map(float, values)
+        lower = self.duration(minimum)
+        upper = _round_duration(maximum, self.period, round_up=False)
         if lower > upper:
             raise ValueError(
                 "Fine duration bounds must include a sample grid point allowing both ramps."
@@ -160,17 +199,21 @@ class _CalibrationAcquisition:
         return lower, upper
 
     def decay_durations(
-        self, duration: float, factors: NDArray[np.float64], stage: str
+        self, duration: float, factors: NDArray[np.float64] | None, stage: str
     ) -> NDArray[np.float64]:
         """Keep the drive-off reference and require four distinct driven points."""
+        selected = _DEFAULT_DECAY_FACTORS if factors is None else factors
         durations = np.unique(
-            [self.duration(duration * factor) if factor else 0.0 for factor in factors]
+            [self.duration(duration * factor) if factor else 0.0 for factor in selected]
         )
-        if np.count_nonzero(durations > 0) < _MIN_DRIVEN_POINTS:
-            raise _UnresolvedCalibration(
-                f"{stage}: at least four distinct positive durations are required on the sample grid."
-            )
-        return durations
+        if np.count_nonzero(durations > 0) >= _MIN_DRIVEN_POINTS:
+            return durations
+        if factors is None:
+            # The default grid already contains duration, 2 × duration, and 4 × duration.
+            return np.sort(np.append(durations, self.duration(3 * duration)))
+        raise _UnresolvedCalibration(
+            f"{stage}: at least four distinct positive durations are required on the sample grid."
+        )
 
     def acquire(
         self,
@@ -247,7 +290,7 @@ def _decay_time(sweep: _Sweep, column: int, stage: str) -> float:
     """Fit the time constant of the population measured with the drive on."""
     driven = sweep.x > 0
     x = sweep.x[driven]
-    # Apply the amplitude bound at the first measured drive duration.
+    # The common ramp correction cancels in elapsed time from the first driven point.
     elapsed = x - x[0]
     population = sweep.populations[driven, column]
     error = sweep.standard_error[driven, column]

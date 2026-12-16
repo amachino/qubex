@@ -17,6 +17,12 @@ from qubex import Experiment
 from qubex.backend.quel1 import Quel1BackendExecutionResult
 from qubex.backend.quel1.quel1_execution_payload import Quel1ExecutionPayload
 from qubex.contrib.experiment._reset import calibration as acquisition
+from qubex.contrib.experiment._reset.g0e1.calibration import (
+    _G0E1_COARSE_OFFSETS,
+    _G0E1_FINE_OFFSETS,
+    _sweep_offsets,
+)
+from qubex.contrib.experiment._reset.waveforms import _ResetTone
 from qubex.contrib.experiment.g0e1_reset import (
     calibrate_g0e1_reset,
     configure_g0e1_reset,
@@ -154,7 +160,8 @@ def test_three_channel_configuration_replaces_driver_bindings(experiment, monkey
     assert experiment.targets["Q00-ef"].channel.number == 0
     assert experiment.targets["Q00-Q01"].channel.number == 1
     reset = experiment.targets["Q00-g0e1"]
-    assert abs(reset.frequency - reset.fine_frequency) + 0.06 <= 0.2
+    assert abs(reset.frequency - 0.080 - reset.fine_frequency) <= 0.2
+    assert abs(reset.frequency + 0.010 - reset.fine_frequency) <= 0.2
     schedule = PulseSchedule()
     schedule.add(
         reset.label,
@@ -524,6 +531,60 @@ def test_saved_frequency_and_explicit_override(experiment, monkeypatch, tmp_path
     assert experiment.targets["Q00-g0e1"].frequency == pytest.approx(8.94)
 
 
+def test_default_configuration_reserves_the_asymmetric_calibration_sweep(
+    experiment, monkeypatch
+):
+    """Use the fixed asymmetric reservation when a wider reservation fails."""
+    push = _hardware(experiment, monkeypatch)
+    _set_frequencies(experiment, "control_frequency", Q00=7.858526)
+    _set_frequencies(experiment, "control_frequency_ef", Q00=7.491395)
+    center = {"Q00": 9.062}
+
+    with pytest.raises(ValueError, match=r"Q00.*bandwidth"):
+        configure_g0e1_reset(
+            experiment,
+            "Q00",
+            frequencies_ghz=center,
+            sweep_half_width_ghz=0.06,
+            confirm=False,
+        )
+
+    report = configure_g0e1_reset(
+        experiment, "Q00", frequencies_ghz=center, confirm=False
+    )
+
+    assert report is not None
+    reset = experiment.targets["Q00-g0e1"]
+    for frequency in (reset.frequency - 0.080, reset.frequency + 0.010):
+        assert abs(frequency - reset.fine_frequency) <= 0.2
+        assert abs(frequency - reset.channel.coarse_frequency / 1e9) <= 0.8
+    push.assert_called_once()
+
+
+def test_reserved_quel1_sweep_accepts_an_endpoint_at_the_if_limit(
+    experiment, monkeypatch
+):
+    """The default sweeps fit when the planned upper endpoint reaches the IF limit."""
+    _hardware(experiment, monkeypatch)
+    _set_frequencies(experiment, "control_frequency", Q00=6.553125)
+    _set_frequencies(experiment, "control_frequency_ef", Q00=6.403125)
+    configure_g0e1_reset(
+        experiment, "Q00", frequencies_ghz={"Q00": 7.993125}, confirm=False
+    )
+    reset = experiment.targets["Q00-g0e1"]
+    tone = _ResetTone(reset.label, reset.frequency, 1)
+    coarse = reset.frequency + np.asarray(_G0E1_COARSE_OFFSETS)
+    fine = coarse[-2] + np.asarray(_G0E1_FINE_OFFSETS)
+    assert reset.channel.coarse_frequency == 7_203_125_000
+
+    np.testing.assert_allclose(
+        _sweep_offsets(tone, reset, 2, coarse), _G0E1_COARSE_OFFSETS
+    )
+    np.testing.assert_allclose(
+        _sweep_offsets(tone, reset, 2, fine), fine - reset.frequency
+    )
+
+
 def test_unsupported_sweep_leaves_the_previous_session_in_place(
     experiment, monkeypatch
 ):
@@ -836,7 +897,7 @@ def test_calibration_uses_configured_quel1_carrier(
 
     assert result.data["success"] is True, result.data["message"]
     assert result.data["tau_ge_ns"] == pytest.approx(tau)
-    assert result.data["reset_parameters"]["drive_duration_ns"] == 3004
+    assert result.data["reset_parameters"]["drive_duration_ns"] == 3028
     assert backend.get_resource_map([alias])[alias][0]["target"]["frequency"] == center
     push.assert_called_once()
 
