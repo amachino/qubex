@@ -57,11 +57,12 @@ from .pulses import (
 )
 
 _DEFAULT_GE_RABI_FREQUENCY_GHZ = 1.0
+_DEFAULT_F0G1_COARSE_DURATION_NS = 256
 _F0G1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-60, 61, 6))
-_F0G1_FINE_OFFSETS = tuple(x / 1000 for x in range(-10, 11))
-_EF_COARSE_OFFSETS = tuple(x / 1000 for x in range(-60, 13, 4))
-_EF_FINE_OFFSETS = tuple(x / 4000 for x in range(-16, 17))
-_EF_REFINEMENT_OFFSETS = (-0.000375, -0.000125, 0.000125, 0.000375)
+_F0G1_FINE_OFFSETS = tuple(x * 1.5 / 1000 for x in range(-4, 5))
+_EF_COARSE_OFFSETS = tuple(x / 1000 for x in range(-48, 13, 4))
+_EF_FINE_OFFSETS = tuple(x * 0.5 / 1000 for x in range(-8, 9))
+_EF_REFINEMENT_OFFSETS = (-0.00075, -0.00025, 0.00025, 0.00075)
 _SWEEP_GROUPS = {
     "f0g1_frequency": ("f0g1_coarse", "f0g1_fine"),
     "f0g1_decay": ("f0g1_decay",),
@@ -107,6 +108,7 @@ class _CalibrationRun(_CalibrationAcquisition):
         calibration_n_shots: int,
         shot_interval: float | None,
         enable_tqdm: bool,
+        plot: bool,
     ) -> None:
         self.backend = _configured_backend(exp, target)
         super().__init__(
@@ -121,6 +123,7 @@ class _CalibrationRun(_CalibrationAcquisition):
             calibration_n_shots=calibration_n_shots,
             shot_interval=shot_interval,
             enable_tqdm=enable_tqdm,
+            plot=plot,
         )
         self.preparations = _preparations(exp, target)
         self.stage = ""
@@ -225,20 +228,23 @@ def _find_f0g1_frequency(
     duration_bounds: tuple[float, float],
 ) -> tuple[float, float]:
     """Resolve the single-tone frequency with a contrast-adjusted fine sweep."""
-    coarse = run.frequency_sweep(
-        "f0g1_coarse", "f", (), tone, tone.carrier_ghz + coarse_offsets, coarse_duration
-    )
-    peak = _peak_index(coarse, 0, "f0g1_coarse")
+    stage = "f0g1_coarse"
+    with run.show_stage(stage):
+        coarse = run.frequency_sweep(
+            stage, "f", (), tone, tone.carrier_ghz + coarse_offsets, coarse_duration
+        )
+    peak = _peak_index(coarse, 0, stage)
     ground = float(coarse.populations[peak, 0])
     duration = run.estimate_fine_duration(
         coarse_duration, ground, target_population, duration_bounds
     )
-    fine = run.frequency_sweep(
-        "f0g1_fine", "f", (), tone, coarse.x[peak] + fine_offsets, duration
-    )
-    return _quadratic_center(
-        fine, _peak_index(fine, 0, "f0g1_fine"), 0, "f0g1_fine"
-    ), duration
+    stage = "f0g1_fine"
+    with run.show_stage(stage):
+        fine = run.frequency_sweep(
+            stage, "f", (), tone, coarse.x[peak] + fine_offsets, duration
+        )
+        frequency = _quadratic_center(fine, _peak_index(fine, 0, stage), 0, stage)
+    return frequency, duration
 
 
 def _measure_f0g1_decay(
@@ -249,18 +255,17 @@ def _measure_f0g1_decay(
 ) -> float:
     """Resolve the population time constant at the selected f0g1 frequency."""
     stage = "f0g1_decay"
-    durations = run.decay_durations(duration, factors, stage)
-    return _decay_time(
-        run.measure(
+    run.stage = stage
+    with run.show_stage(stage):
+        durations = run.decay_durations(duration, factors, stage)
+        sweep = run.measure(
             stage,
             "f",
             durations,
             "Drive duration (ns)",
             [(float(time), (tone,)) for time in durations],
-        ),
-        0,
-        stage,
-    )
+        )
+        return _decay_time(sweep, 0, stage)
 
 
 def calibrate_f0g1_drive(
@@ -273,7 +278,7 @@ def calibrate_f0g1_drive(
     ramp_duration_ns: float = 16,
     wait_duration_ns: float = 256,
     f0g1_coarse_offsets_ghz: ArrayLike = _F0G1_COARSE_OFFSETS,
-    f0g1_coarse_duration_ns: float = 512,
+    f0g1_coarse_duration_ns: float = _DEFAULT_F0G1_COARSE_DURATION_NS,
     f0g1_fine_offsets_ghz: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
     f0g1_fine_duration_bounds_ns: tuple[float, float] | None = None,
@@ -306,8 +311,10 @@ def calibrate_f0g1_drive(
         Time of each ramp and the post-drive wait in ns.
     f0g1_coarse_offsets_ghz, f0g1_fine_offsets_ghz : array_like
         Offsets relative to the coarse reference and to the coarse peak, respectively.
+        The default coarse sweep spans ±60 MHz in 6 MHz steps. The default
+        fine sweep spans ±6 MHz in 1.5 MHz steps.
     f0g1_coarse_duration_ns : float
-        Coarse pulse duration including the ramps.
+        Coarse pulse duration including the ramps. Defaults to 256 ns.
     f0g1_fine_target_population, f0g1_fine_duration_bounds_ns : float, tuple or None
         Desired ground population and allowed interval for fine pulse duration.
         By default the bounds are two ramps and 2048 ns.
@@ -322,8 +329,10 @@ def calibrate_f0g1_drive(
         Shots per GEF measurement and calibration configuration, respectively.
     shot_interval : float | None
         Shot interval in ns. Defaults to the configured measurement interval.
-    enable_tqdm, plot : bool
-        Control acquisition progress and figure display.
+    enable_tqdm : bool
+        Show acquisition progress.
+    plot : bool
+        Display each measured stage as it completes, including any available fit.
 
     Returns
     -------
@@ -354,6 +363,7 @@ def calibrate_f0g1_drive(
         calibration_n_shots=calibration_n_shots,
         shot_interval=shot_interval,
         enable_tqdm=enable_tqdm,
+        plot=plot,
     )
     amplitude = _resolve_drive_amplitude(
         exp,
@@ -401,7 +411,6 @@ def calibrate_f0g1_drive(
             f0g1_fine_target_population,
             fine_bounds,
         )
-        run.stage = "f0g1_decay"
         tau = _measure_f0g1_decay(
             run, replace(tone, carrier_ghz=frequency), duration, factors
         )
@@ -409,9 +418,6 @@ def calibrate_f0g1_drive(
         failed_stage, message = run.stage, str(exc)
 
     figures = _sweep_figures(run.sweeps, _SWEEP_GROUPS)
-    if plot:
-        for figure in figures.values():
-            figure.show()
     return F0G1DriveCalibration(
         exp.config_loader.system_id,
         target,
@@ -499,30 +505,34 @@ def _calibrate_ef_tone(
     fine_duration: float,
 ) -> float:
     """Find ef with a coarse probe followed by the production two-tone pulse."""
-    coarse = run.frequency_sweep(
-        "ef_coarse",
-        "e",
-        (f0g1,),
-        replace(ef, amplitude=amplitudes["coarse_applied"]),
-        ef.carrier_ghz + coarse_offsets,
-        coarse_duration,
-    )
-    candidate = coarse.x[_peak_index(coarse, 1, "ef_coarse", dip=True)]
-    fine = run.frequency_sweep(
-        "ef_fine", "e", (f0g1,), ef, candidate + fine_offsets, fine_duration
-    )
-    peak = _peak_index(fine, 0, "ef_fine")
-    extra = fine.x[peak] + refinement_offsets
-    extra = extra[(extra > fine.x[0]) & (extra < fine.x[-1])]
-    extra = extra[
-        ~np.any(np.isclose(extra[:, None], fine.x, atol=1e-12, rtol=0), axis=1)
-    ]
-    if extra.size:
-        added = run.frequency_sweep(
-            "ef_refinement", "e", (f0g1,), ef, extra, fine_duration
+    stage = "ef_coarse"
+    with run.show_stage(stage):
+        coarse = run.frequency_sweep(
+            stage,
+            "e",
+            (f0g1,),
+            replace(ef, amplitude=amplitudes["coarse_applied"]),
+            ef.carrier_ghz + coarse_offsets,
+            coarse_duration,
         )
-        fine = run.sweeps["ef_fine"] = _join_sweeps(fine, added)
-    return _gaussian_center(fine, _peak_index(fine, 0, "ef_fine"))
+    candidate = coarse.x[_peak_index(coarse, 1, stage, dip=True)]
+    stage = "ef_fine"
+    with run.show_stage(stage):
+        fine = run.frequency_sweep(
+            stage, "e", (f0g1,), ef, candidate + fine_offsets, fine_duration
+        )
+        peak = _peak_index(fine, 0, stage)
+        extra = fine.x[peak] + refinement_offsets
+        extra = extra[(extra > fine.x[0]) & (extra < fine.x[-1])]
+        extra = extra[
+            ~np.any(np.isclose(extra[:, None], fine.x, atol=1e-12, rtol=0), axis=1)
+        ]
+        if extra.size:
+            added = run.frequency_sweep(
+                "ef_refinement", "e", (f0g1,), ef, extra, fine_duration
+            )
+            fine = run.sweeps[stage] = _join_sweeps(fine, added)
+        return _gaussian_center(fine, _peak_index(fine, 0, stage))
 
 
 def calibrate_f0g1_reset(
@@ -538,7 +548,7 @@ def calibrate_f0g1_reset(
     ramp_duration_ns: float = 16,
     wait_duration_ns: float = 256,
     f0g1_coarse_offsets_ghz: ArrayLike = _F0G1_COARSE_OFFSETS,
-    f0g1_coarse_duration_ns: float = 512,
+    f0g1_coarse_duration_ns: float = _DEFAULT_F0G1_COARSE_DURATION_NS,
     f0g1_fine_offsets_ghz: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
     f0g1_fine_duration_bounds_ns: tuple[float, float] | None = None,
@@ -587,13 +597,17 @@ def calibrate_f0g1_reset(
         Rabi frequency used to calculate the coarse probe amplitude.
     ef_coarse_offsets_ghz, ef_fine_offsets_ghz, ef_refinement_offsets_ghz : array_like
         Offsets from the configured EF carrier, coarse peak and fine peak,
-        respectively. An empty refinement grid skips additional points.
+        respectively. By default, the coarse sweep spans -48 to +12 MHz in
+        4 MHz steps, the fine sweep spans ±4 MHz in 0.5 MHz steps, and
+        refinement adds points at ±0.25 and ±0.75 MHz from the fine peak.
+        An empty refinement grid skips additional points.
     ef_coarse_duration_factor, ef_fine_duration_factor : float
         Coarse and fine pulse lengths in units of the single-tone decay time.
     calibration : Mapping | None
         Optional GEF calibration for acquisition, including after resuming at ef.
     plot : bool
-        Whether to display the generated figures.
+        Display each newly measured stage as it completes, including any available
+        fit. The EF fine figure includes any acquired refinement points.
 
     Returns
     -------
@@ -655,7 +669,7 @@ def calibrate_f0g1_reset(
             calibration_n_shots=calibration_n_shots,
             shot_interval=shot_interval,
             enable_tqdm=enable_tqdm,
-            plot=False,
+            plot=plot,
         )
         calibration = drive.calibration
     elif (drive.system_id, drive.target) != (system_id, target) or not drive.success:
@@ -677,6 +691,7 @@ def calibrate_f0g1_reset(
             calibration_n_shots=calibration_n_shots,
             shot_interval=shot_interval,
             enable_tqdm=enable_tqdm,
+            plot=plot,
         )
         budget = 1 - _positive("calibrated f0g1 amplitude", drive.amplitude)
         if budget <= 0:
@@ -729,9 +744,6 @@ def calibrate_f0g1_reset(
         data["ef_sweeps"] = run.sweeps
         figures.update(_sweep_figures(run.sweeps, _SWEEP_GROUPS))
 
-    if plot:
-        for figure in figures.values():
-            figure.show()
     data.update(
         success=failed_stage is None, failed_stage=failed_stage, message=message
     )

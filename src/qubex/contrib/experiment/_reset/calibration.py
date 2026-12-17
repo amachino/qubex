@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from numbers import Real
 from typing import cast
@@ -29,6 +31,8 @@ from qubex.contrib.experiment.gef_population_estimation import (
 from qubex.experiment import Experiment
 
 from .waveforms import _drive_pulse, _grid_duration, _ResetTone
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_N_SHOTS = 2048
 _DEFAULT_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
@@ -151,6 +155,7 @@ class _CalibrationAcquisition:
         calibration_n_shots: int,
         shot_interval: float | None,
         enable_tqdm: bool,
+        plot: bool,
     ) -> None:
         self.exp = exp
         self.target = target
@@ -187,6 +192,7 @@ class _CalibrationAcquisition:
             )
         self.shot_interval = _resolve_shot_interval(exp, shot_interval)
         self.enable_tqdm = enable_tqdm
+        self.plot = plot
         self.sweeps: dict[str, _Sweep] = {}
 
     def duration(self, value: float) -> float:
@@ -296,6 +302,24 @@ class _CalibrationAcquisition:
         self.sweeps[stage] = sweep
         return sweep
 
+    @contextmanager
+    def show_stage(self, stage: str) -> Iterator[None]:
+        """Display acquired data and any fit when a calibration stage ends."""
+        try:
+            yield
+        finally:
+            if self.plot and stage in self.sweeps:
+                figure = _sweep_figure({stage: self.sweeps[stage]})
+                try:
+                    figure.show()
+                except Exception as exc:
+                    logger.warning(
+                        "Could not display the %s calibration figure for %s: %s",
+                        stage,
+                        self.target,
+                        exc,
+                    )
+
 
 def _peak_index(sweep: _Sweep, column: int, stage: str, *, dip: bool = False) -> int:
     """Require an interior peak distinguishable from both sides of the sweep."""
@@ -377,51 +401,52 @@ def _sweep_title(stage: str, sweep: _Sweep) -> str:
     return f"{stage}<br><sup>{amplitudes} · {duration}</sup>"
 
 
+def _sweep_figure(sweeps: Mapping[str, _Sweep]) -> go.Figure:
+    """Plot the measured populations and available fits in stage order."""
+    figure = make_subplots(
+        rows=len(sweeps),
+        cols=1,
+        subplot_titles=tuple(
+            _sweep_title(stage, sweep) for stage, sweep in sweeps.items()
+        ),
+    )
+    for row, sweep in enumerate(sweeps.values(), start=1):
+        for index, state in enumerate("gef"):
+            figure.add_trace(
+                go.Scatter(
+                    x=sweep.x,
+                    y=sweep.populations[:, index],
+                    error_y={"array": sweep.standard_error[:, index]},
+                    mode="markers",
+                    name=f"P_{state}",
+                    legendgroup=state,
+                    showlegend=row == 1,
+                    marker={"color": COLORS[index]},
+                ),
+                row=row,
+                col=1,
+            )
+        if sweep.fit is not None:
+            figure.add_trace(
+                go.Scatter(x=sweep.fit[0], y=sweep.fit[1], mode="lines", name="Fit"),
+                row=row,
+                col=1,
+            )
+        figure.update_xaxes(title_text=sweep.axis, row=row, col=1)
+        figure.update_yaxes(title_text="Population", row=row, col=1)
+    figure.update_layout(
+        template="plotly_white", width=DEFAULT_WIDTH, height=330 * len(sweeps)
+    )
+    return figure
+
+
 def _sweep_figures(
     sweeps: Mapping[str, _Sweep], groups: Mapping[str, Sequence[str]]
 ) -> dict[str, go.Figure]:
     """Build named figures for all measured stages, including failed fits."""
     figures = {}
     for group, stages in groups.items():
-        measured = [key for key in stages if key in sweeps]
-        if not measured:
-            continue
-        figure = make_subplots(
-            rows=len(measured),
-            cols=1,
-            subplot_titles=tuple(
-                _sweep_title(stage, sweeps[stage]) for stage in measured
-            ),
-        )
-        for row, key in enumerate(measured, start=1):
-            sweep = sweeps[key]
-            for index, state in enumerate("gef"):
-                figure.add_trace(
-                    go.Scatter(
-                        x=sweep.x,
-                        y=sweep.populations[:, index],
-                        error_y={"array": sweep.standard_error[:, index]},
-                        mode="markers",
-                        name=f"P_{state}",
-                        legendgroup=state,
-                        showlegend=row == 1,
-                        marker={"color": COLORS[index]},
-                    ),
-                    row=row,
-                    col=1,
-                )
-            if sweep.fit is not None:
-                figure.add_trace(
-                    go.Scatter(
-                        x=sweep.fit[0], y=sweep.fit[1], mode="lines", name="Fit"
-                    ),
-                    row=row,
-                    col=1,
-                )
-            figure.update_xaxes(title_text=sweep.axis, row=row, col=1)
-            figure.update_yaxes(title_text="Population", row=row, col=1)
-        figure.update_layout(
-            template="plotly_white", width=DEFAULT_WIDTH, height=330 * len(measured)
-        )
-        figures[group] = figure
+        measured = {stage: sweeps[stage] for stage in stages if stage in sweeps}
+        if measured:
+            figures[group] = _sweep_figure(measured)
     return figures

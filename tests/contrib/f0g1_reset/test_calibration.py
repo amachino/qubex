@@ -167,6 +167,26 @@ def session(monkeypatch):
     return SimpleNamespace(exp=exp, state=state, instruments=instruments, tone=tone)
 
 
+@pytest.fixture
+def shown_stages(session, monkeypatch):
+    """Record each displayed stage and how many sweeps had been acquired."""
+    shown = []
+
+    def show(figure):
+        [title] = figure.layout.annotations
+        stage = title.text.split("<br>", 1)[0]
+        shown.append(
+            (
+                stage,
+                len(session.state.batches),
+                any(trace.name == "Fit" for trace in figure.data),
+            )
+        )
+
+    monkeypatch.setattr(go.Figure, "show", show)
+    return shown
+
+
 @pytest.mark.parametrize(
     ("label", "full_reset"),
     [
@@ -214,7 +234,6 @@ def test_full_calibration_saves_a_reusable_reset(
     convert.assert_any_call("Q064", options.get("ge_rabi_frequency_ghz", 1.0))
     assert session.exp.policy == "required"
     batches = session.state.batches
-    assert [len(sequences) for _, sequences, _ in batches] == [21, 21, 6, 19, 33, 4]
     assert batches[0][2]["calibration"] is None
     assert all(options["calibration"] is not None for _, _, options in batches[1:])
     assert all(options["n_shots"] == 2048 for _, _, options in batches)
@@ -233,46 +252,76 @@ def test_full_calibration_saves_a_reusable_reset(
         )
         assert "Drive 2400 ns" in title
     traces = result.get_figure("f0g1_decay").to_dict()["data"]
+    assert len(traces[0]["x"]) == 6
     assert traces[0]["x"][0] == 0
     assert traces[0]["y"][0] == pytest.approx(0.12)
     assert traces[-1]["x"][0] == traces[0]["x"][1]
     path = Path(".calibration/144Qv3-quel3/f0g1_reset.yaml")
-    saved = yaml.safe_load(path.read_text())["data"]["Q064"]
+    document = yaml.safe_load(path.read_text())
+    assert isinstance(document, dict)
+    saved = document["data"]["Q064"]
     assert saved["f0g1_amplitude"] == pytest.approx(amplitude)
     assert saved["f0g1_frequency_ghz"] == pytest.approx(1.6633, abs=0.00015)
     assert saved["ef_reset_frequency_ghz"] == pytest.approx(3.7886, abs=0.00006)
     assert saved["ef_reset_amplitude"] == pytest.approx(1 / (4 * np.pi * 480 * 0.5))
     assert saved["drive_duration_ns"] == pytest.approx(9620, abs=0.4)
     drive = result.data["f0g1_calibration"]
-    assert drive.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(384.4)
+    assert drive.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(350.4)
     assert saved["calibrated_at"].endswith("+00:00")
     assert prepare_f0g1_reset(session.exp, "Q064").is_valid()
-    first_sweep = list(batches[0][1].values())
+    sweeps = {label: sequences for label, sequences, _ in batches}
+    f0g1_tone, ef_tone = "Q064-f0g1", "Q064-ef-reset"
+    coarse = sweeps["f0g1 coarse"]
     assert all(
-        schedule.get_frequency("Q064-f0g1") == pytest.approx(reference)
-        for schedule in first_sweep
+        schedule.get_frequency(f0g1_tone) == pytest.approx(reference)
+        for schedule in coarse.values()
     )
-    assert session.tone(first_sweep[0], "Q064-f0g1")[0] == pytest.approx(
-        reference - 0.06
-    )
-    assert session.tone(first_sweep[-1], "Q064-f0g1")[0] == pytest.approx(
-        reference + 0.06
-    )
-    assert session.tone(first_sweep[0], "Q064-f0g1")[1] == pytest.approx(512)
-    assert session.tone(first_sweep[0], "Q064-f0g1")[2] == pytest.approx(amplitude)
-    assert session.tone(batches[1][1]["0"], "Q064-f0g1")[1] < 512
-    assert session.tone(batches[3][1]["0"], "Q064-ef-reset")[1] == pytest.approx(2400)
-    assert session.tone(batches[4][1]["0"], "Q064-ef-reset")[1] == pytest.approx(2400)
+    assert session.tone(coarse["0"], f0g1_tone)[1:] == pytest.approx((256, amplitude))
+    assert session.tone(sweeps["ef coarse"]["0"], ef_tone)[1] == pytest.approx(2400)
+    assert session.tone(sweeps["ef fine"]["0"], ef_tone)[1] == pytest.approx(2400)
+    for stage, tone, expected in (
+        ("f0g1 coarse", f0g1_tone, reference + np.linspace(-0.060, 0.060, 21)),
+        ("f0g1 fine", f0g1_tone, 1.662 + np.linspace(-0.006, 0.006, 9)),
+        ("ef coarse", ef_tone, 3.8 + np.linspace(-0.048, 0.012, 16)),
+        ("ef fine", ef_tone, 3.788 + np.linspace(-0.004, 0.004, 17)),
+        (
+            "ef refinement",
+            ef_tone,
+            3.7885 + np.array([-0.00075, -0.00025, 0.00025, 0.00075]),
+        ),
+    ):
+        frequencies = [session.tone(s, tone)[0] for s in sweeps[stage].values()]
+        np.testing.assert_allclose(frequencies, expected, rtol=0, atol=1e-12)
 
 
-def test_ef_failure_returns_figures_and_can_be_retried(session, tmp_path):
+def test_full_calibration_displays_each_stage_before_the_next_measurement(
+    session, shown_stages, tmp_path
+):
+    """Show each completed stage with its fit, merging the EF refinement into fine."""
+    result = calibrate_f0g1_reset(
+        session.exp, "Q064", path=tmp_path / "reset.yaml", plot=True
+    )
+
+    assert result.data["success"] is True
+    assert shown_stages == [
+        ("f0g1_coarse", 1, False),
+        ("f0g1_fine", 2, True),
+        ("f0g1_decay", 3, True),
+        ("ef_coarse", 4, False),
+        ("ef_fine", 6, True),
+    ]
+    assert len(result.get_figure("ef_frequency").layout.annotations) == 2
+
+
+def test_ef_failure_returns_figures_and_can_be_retried(session, shown_stages, tmp_path):
     """An unresolved ef peak leaves the YAML intact and the single tone reusable."""
     path = tmp_path / "reset.yaml"
     session.state.no_ef_peak = True
-    failed = calibrate_f0g1_reset(session.exp, "Q064", path=path, plot=False)
+    failed = calibrate_f0g1_reset(session.exp, "Q064", path=path, plot=True)
     assert failed.data["success"] is False
     assert failed.data["failed_stage"] == "ef_fine"
     assert failed.get_figure("ef_frequency").data
+    assert shown_stages[-2:] == [("ef_coarse", 4, False), ("ef_fine", 5, False)]
     assert not path.exists()
 
     drive = failed.data["f0g1_calibration"]
@@ -299,24 +348,50 @@ def test_ef_failure_returns_figures_and_can_be_retried(session, tmp_path):
     if os.name == "posix":
         path.chmod(0o640)
     session.state.batches.clear()
+    shown_stages.clear()
     session.state.no_ef_peak = False
     result = calibrate_f0g1_reset(
         session.exp,
         "Q064",
         f0g1_calibration=drive,
         path=path,
-        plot=False,
+        plot=True,
         calibration_n_shots=1,
     )
     assert result.data["success"] is True
+    assert shown_stages == [("ef_coarse", 1, False), ("ef_fine", 3, True)]
     assert all(label.startswith("ef ") for label, _, _ in session.state.batches)
     assert all(
         options["calibration"] is drive.calibration
         for _, _, options in session.state.batches
     )
-    assert yaml.safe_load(path.read_text())["data"]["Q063"] == entry
+    document = yaml.safe_load(path.read_text())
+    assert isinstance(document, dict)
+    assert document["data"]["Q063"] == entry
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+@pytest.mark.parametrize("unresolved_ef", [False, True])
+def test_calibration_preserves_results_when_display_fails(
+    session, monkeypatch, tmp_path, caplog, unresolved_ef
+):
+    """A renderer error leaves successful calibration and unresolved diagnostics intact."""
+    path = tmp_path / "reset.yaml"
+    session.state.no_ef_peak = unresolved_ef
+    show = Mock(side_effect=ValueError("Renderer unavailable"))
+    monkeypatch.setattr(go.Figure, "show", show)
+
+    result = calibrate_f0g1_reset(session.exp, "Q064", path=path, plot=True)
+
+    assert show.call_count == 5
+    assert result.get_figure("ef_frequency").data
+    assert "Renderer unavailable" in caplog.text
+    assert result.data["success"] is (not unresolved_ef)
+    if unresolved_ef:
+        assert result.data["failed_stage"] == "ef_fine"
+        assert "sweep boundary" in result.data["message"]
+    assert path.exists() is (not unresolved_ef)
 
 
 def test_ef_fine_sweep_outside_band_can_resume(session, tmp_path):
@@ -355,22 +430,24 @@ def test_calibration_rejects_too_few_driven_durations_before_acquisition(session
     assert not session.state.batches
 
 
-def test_decay_requires_four_distinct_positive_durations(session):
+def test_decay_requires_four_distinct_positive_durations(session, shown_stages):
     """The decay stage requires four driven points after sample-grid alignment."""
     result = calibrate_f0g1_drive(
         session.exp,
         "Q064",
         f0g1_decay_duration_factors=[0, 0.0001, 0.0002, 1, 4],
-        plot=False,
+        plot=True,
     )
 
     assert result.failed_stage == "f0g1_decay"
+    assert result.sweeps["f0g1_coarse"].drive_duration_ns == pytest.approx(256)
     assert result.message is not None
     assert "positive durations" in result.message
     assert [label for label, _, _ in session.state.batches] == [
         "f0g1 coarse",
         "f0g1 fine",
     ]
+    assert shown_stages == [("f0g1_coarse", 1, False), ("f0g1_fine", 2, True)]
 
 
 @pytest.mark.parametrize(

@@ -216,8 +216,10 @@ def calibrate_g0e1_reset(
         Shots per measurement configuration and per calibration configuration.
     shot_interval : float | None, optional
         Shot interval in ns. Defaults to the configured measurement interval.
-    enable_tqdm, plot : bool, optional
-        Control acquisition progress and figure display.
+    enable_tqdm : bool, optional
+        Show acquisition progress.
+    plot : bool, optional
+        Display each measured stage as it completes, including any available fit.
 
     Returns
     -------
@@ -277,6 +279,7 @@ def calibrate_g0e1_reset(
         calibration_n_shots=calibration_n_shots,
         shot_interval=shot_interval,
         enable_tqdm=enable_tqdm,
+        plot=plot,
     )
     coarse_duration = _grid_duration(
         "g0e1_coarse_duration_ns",
@@ -308,15 +311,16 @@ def calibrate_g0e1_reset(
         )
 
     stage = "g0e1_coarse"
-    coarse = _frequency_sweep(
-        run,
-        stage,
-        tone,
-        resource,
-        period,
-        reference + coarse_offsets,
-        coarse_duration,
-    )
+    with run.show_stage(stage):
+        coarse = _frequency_sweep(
+            run,
+            stage,
+            tone,
+            resource,
+            period,
+            reference + coarse_offsets,
+            coarse_duration,
+        )
     data: dict[str, object] = {"target": target, "sweeps": run.sweeps}
     try:
         peak = _peak_index(coarse, _E_POPULATION, stage)
@@ -328,17 +332,25 @@ def calibrate_g0e1_reset(
             coarse_duration, transferred, fine_target, fine_bounds
         )
         stage = "g0e1_fine"
-        fine = _frequency_sweep(
-            run, stage, tone, resource, period, coarse.x[peak] + fine_offsets, duration
-        )
-        peak = _peak_index(fine, _E_POPULATION, stage)
-        frequency = _quadratic_center(fine, peak, _E_POPULATION, stage)
+        with run.show_stage(stage):
+            fine = _frequency_sweep(
+                run,
+                stage,
+                tone,
+                resource,
+                period,
+                coarse.x[peak] + fine_offsets,
+                duration,
+            )
+            peak = _peak_index(fine, _E_POPULATION, stage)
+            frequency = _quadratic_center(fine, peak, _E_POPULATION, stage)
         data["g0e1_frequency_ghz"] = frequency
         stage = "g0e1_decay"
         decay_tone = _calibrated_reset_tone(
             exp, backend, reset_label, frequency, amplitude, period
         )
-        tau = _measure_decay(run, decay_tone, duration, factors)
+        with run.show_stage(stage):
+            tau = _measure_decay(run, decay_tone, duration, factors)
     except _UnresolvedCalibration as exc:
         data.update(success=False, failed_stage=stage, message=str(exc))
     else:
@@ -364,7 +376,4 @@ def calibrate_g0e1_reset(
 
     data["calibration"] = run.calibration
     figures = _sweep_figures(run.sweeps, _SWEEP_GROUPS)
-    if plot:
-        for figure in figures.values():
-            figure.show()
     return Result(data=data, figure=figures.get("g0e1_frequency"), figures=figures)

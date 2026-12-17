@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import plotly.graph_objects as go
 import pytest
 import yaml
 from qxpulse import FlatTop, Rect
@@ -114,10 +115,12 @@ def test_calibration_saves_frequency_and_ten_decay_times(
     exp = calibration_session
     path = save_reset_settings("Q01")
     original = yaml.safe_load(path.read_text())
+    assert isinstance(original, dict)
     original["metadata"] = {"note": "Keep existing calibration metadata"}
     path.write_text(yaml.safe_dump(original))
     acquired = {"Q00": GefPopulationCalibration("Q00", np.zeros((3, 5)), {}, {}, 10)}
     batches = []
+    shown = []
     frequency = 5.5905
 
     def measure(experiment, *, sequences, calibration, n_bootstrap, **_):
@@ -166,17 +169,30 @@ def test_calibration_saves_frequency_and_ten_decay_times(
             pe[0] = 0.02
         return _gef_result(sequences, pe, acquired)
 
+    def show(figure):
+        [title] = figure.layout.annotations
+        stage = title.text.split("<br>", 1)[0]
+        shown.append(
+            (stage, len(batches), any(trace.name == "Fit" for trace in figure.data))
+        )
+
     monkeypatch.setattr(acquisition, "measure_gef_populations", measure)
+    monkeypatch.setattr(go.Figure, "show", show)
     result = calibrate_g0e1_reset(
         exp,
         "Q00",
         path=path,
         **options,
-        plot=False,
+        plot=True,
         enable_tqdm=False,
     )
 
     assert exp.policy == "required"
+    assert shown == [
+        ("g0e1_coarse", 1, False),
+        ("g0e1_fine", 2, True),
+        ("g0e1_decay", 3, True),
+    ]
     exp.register_custom_target.assert_called_once()
     if "g0e1_amplitude" in options:
         exp.calc_control_amplitude.assert_not_called()
@@ -220,6 +236,7 @@ def test_calibration_saves_frequency_and_ten_decay_times(
     )
     assert result.data["reset_parameters"]["g0e1_amplitude"] == pytest.approx(amplitude)
     saved = yaml.safe_load(path.read_text())
+    assert isinstance(saved, dict)
     entries = saved["data"]
     assert entries["Q00"] == result.data["reset_parameters"]
     assert entries["Q01"] == original["data"]["Q01"]
