@@ -7,7 +7,15 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveFloat,
+    field_validator,
+    model_validator,
+)
+from typing_extensions import Self
 
 from qubex.contrib.experiment._reset.storage import (
     _reset_file_path,
@@ -38,6 +46,16 @@ class _ResetParameters(BaseModel):
     def _validate_calibrated_at(cls, value: str) -> str:
         """Require a calibration timestamp with an explicit timezone."""
         return _validate_timestamp(value)
+
+    @model_validator(mode="after")
+    def _validate_pulse(self) -> Self:
+        """Validate the saved envelope independently of evaluation overrides."""
+        if self.drive_duration_ns < 2 * self.ramp_duration_ns:
+            raise ValueError(
+                "drive_duration_ns must cover two ramp_duration_ns intervals."
+            )
+        _frequency_hz(self.g0e1_frequency_ghz, "g0e1 frequency")
+        return self
 
 
 def _frequency_hz(value: float, name: str) -> float:
@@ -74,13 +92,11 @@ def _load_reset_parameters(
     if target not in data:
         raise ValueError(f"No g0e1 reset settings for {target!r} in {source}.")
     try:
-        parameters = _ResetParameters.model_validate(data[target])
-        _frequency_hz(parameters.g0e1_frequency_ghz, "g0e1 frequency")
+        return _ResetParameters.model_validate(data[target])
     except ValueError as exc:
         raise ValueError(
             f"Invalid g0e1 reset settings for {target!r} in {source}: {exc}"
         ) from exc
-    return parameters
 
 
 def _load_or_create_reset_file(path: Path, system_id: str) -> dict[str, Any]:

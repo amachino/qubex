@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import qubex as qx
-from qubex.pulse import Arbitrary, Blank, PulseSchedule
+from qubex.pulse import Arbitrary, Blank, PulseChannel, PulseSchedule
 
 dt = qx.pulse.get_sampling_period()
 
@@ -31,6 +31,16 @@ def test_init():
     assert ps.duration == 0.0
 
 
+def test_barrier_accounts_for_preloaded_channels():
+    """A channel supplied with samples contributes its full duration to barriers."""
+    sequence = qx.PulseArray([Arbitrary([0.1, 0.2])])
+    schedule = PulseSchedule([PulseChannel("Q00", sequence), PulseChannel("Q01")])
+    schedule.barrier()
+
+    assert schedule.duration == sequence.duration
+    assert schedule.get_sampled_sequence("Q01") == pytest.approx([0.0, 0.0])
+
+
 def test_from_waveforms_rejects_different_sampling_periods():
     """Equal sample counts cannot align waveforms on different grids."""
     with pytest.raises(ValueError, match="sampling period"):
@@ -40,6 +50,22 @@ def test_from_waveforms_rejects_different_sampling_periods():
                 "Q01": Arbitrary([0.2], sampling_period=2.0),
             }
         )
+
+
+def test_plot_uses_the_channel_period_for_the_last_step(monkeypatch):
+    """The plot ends at the schedule duration even under a different global period."""
+    monkeypatch.setattr(qx.pulse.Waveform, "SAMPLING_PERIOD", 2.0)
+    schedule = PulseSchedule()
+    schedule.add("Q00", Arbitrary([0.1, 0.2], sampling_period=0.4))
+    plots = []
+    monkeypatch.setattr(
+        "qxpulse.pulse_schedule.show_figure", lambda fig, **_: plots.append(fig)
+    )
+
+    schedule.plot()
+
+    [figure] = plots
+    assert figure.data[0].x == pytest.approx([0.0, 0.4, 0.8], abs=1e-12)
 
 
 def test_add():
@@ -75,6 +101,22 @@ def test_barrier():
         ps.add("Q01", Arbitrary([1j, 0, 1]))
     assert ps.values["Q00"] == pytest.approx([1, 0, 1j, 0, 0, 0])
     assert ps.values["Q01"] == pytest.approx([0, 0, 0, 1j, 0, 1])
+
+
+@pytest.mark.parametrize("declaration", ["initial", "local", "after_global"])
+def test_barrier_aligns_idle_channels_to_the_active_grid(monkeypatch, declaration):
+    """An idle channel uses the active waveform's grid when the global period differs."""
+    monkeypatch.setattr(qx.pulse.Waveform, "SAMPLING_PERIOD", 2.0)
+    labels = ["Q00", "Q01"]
+    schedule = PulseSchedule(labels if declaration == "initial" else None)
+    schedule.add("Q00", Arbitrary([0.1], sampling_period=0.4))
+    if declaration == "after_global":
+        schedule.barrier()
+    schedule.barrier(labels)
+
+    assert schedule.length == 1
+    assert schedule.get_sampled_sequence("Q01") == pytest.approx([0.0], abs=1e-12)
+    assert schedule.get_sequence("Q01").sampling_period == 0.4
 
 
 def test_specific_barrier():

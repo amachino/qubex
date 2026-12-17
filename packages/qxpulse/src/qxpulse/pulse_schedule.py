@@ -90,7 +90,13 @@ class PulseSchedule:
             else:
                 raise TypeError("Invalid channels.")
 
-        self._offsets = defaultdict(lambda: 0.0)
+        self._offsets = defaultdict(
+            float,
+            {
+                label: channel.sequence.duration
+                for label, channel in self._channels.items()
+            },
+        )
         self._global_offset = 0.0
 
     def __enter__(self) -> PulseSchedule:
@@ -223,10 +229,13 @@ class PulseSchedule:
         """
         sampling_period = obj.sampling_period if isinstance(obj, Waveform) else None
         self._add_channels_if_not_exist([label], sampling_period=sampling_period)
-        self._channels[label].sequence.add(obj)
-
+        sequence = self._channels[label].sequence
         if isinstance(obj, Waveform):
+            # A predeclared label or a frame shift does not establish a sample grid.
+            if not self._offsets[label] and obj.cached_duration:
+                sequence._sampling_period = obj.sampling_period
             self._offsets[label] += obj.cached_duration
+        sequence.add(obj)
 
     def barrier(
         self,
@@ -253,11 +262,15 @@ class PulseSchedule:
             labels = list(labels)
 
         self._add_channels_if_not_exist(labels)
-
+        if not labels:
+            return
+        latest = max(labels, key=self._offsets.__getitem__)
+        end = self._offsets[latest]
         for label in labels:
-            diff = self._max_offset(labels) - self._offsets[label]
+            diff = end - self._offsets[label]
             if diff > 0:
-                period = self._channels[label].sequence.sampling_period
+                reference = label if self._offsets[label] else latest
+                period = self._channels[reference].sequence.sampling_period
                 self.add(label, Blank(duration=diff, sampling_period=period))
 
     def call(
@@ -455,7 +468,7 @@ class PulseSchedule:
         )
         for i, (_, seq) in enumerate(sequences.items()):
             if time_unit == "ns":
-                times = np.append(seq.times, seq.times[-1] + seq.SAMPLING_PERIOD)
+                times = np.append(seq.times, seq.duration)
             else:
                 times = np.arange(seq.length + 1)
 
@@ -985,6 +998,8 @@ class PulseSchedule:
         for label in labels:
             if label in self._channels:
                 continue
+            if sampling_period is None and self._global_offset > 0:
+                sampling_period = self._resolve_sampling_period()
             sequence = PulseArray(sampling_period=sampling_period)
             self._channels[label] = PulseChannel(label, sequence=sequence)
             if self._global_offset > 0:
@@ -996,18 +1011,8 @@ class PulseSchedule:
                     ),
                 )
 
-    def _max_offset(
-        self,
-        labels: list[str] | None = None,
-    ) -> float:
-        if labels is None:
-            offsets = list(self._offsets.values())
-        else:
-            offsets = [self._offsets[label] for label in labels]
-
-        max_offset = max(offsets, default=0.0)
-
-        return max_offset
+    def _max_offset(self) -> float:
+        return max(self._offsets.values(), default=0.0)
 
     def _resolve_sampling_period(self) -> float:
         """Return the unique schedule-contained sampling period."""

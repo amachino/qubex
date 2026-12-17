@@ -155,6 +155,17 @@ def test_evaluation_rejects_temporary_carriers_before_alias_deployment(
     exp.register_custom_target.assert_not_called()
 
 
+def test_duration_override_cannot_mask_an_invalid_saved_drive(
+    evaluation_session, save_reset_settings
+):
+    """Reject a saved drive shorter than its two ramps before deploying the alias."""
+    exp = evaluation_session
+    path = save_reset_settings("Q00", drive_duration_ns=4, ramp_duration_ns=4)
+    with pytest.raises(ValueError, match="drive_duration_ns"):
+        evaluate_g0e1_reset(exp, "Q00", path=path, max_drive_duration_ns=20, plot=False)
+    exp.register_custom_target.assert_not_called()
+
+
 def test_evaluation_checks_ef_calibration_before_alias_deployment(
     evaluation_session, save_reset_settings, monkeypatch
 ):

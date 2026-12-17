@@ -480,6 +480,20 @@ def test_reset_measure_uses_backend_sampling_period_for_iq_arrays(
     assert shot.pulse_schedule.get_sampled_sequence("Q00") == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("policy", ["off", "auto"])
+def test_raw_iq_uses_backend_period_without_a_reset(
+    experiment, sync_sweep, monkeypatch, policy
+):
+    """Raw samples keep the backend timing even when no prefix is selected."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 0.4)
+    with experiment.use_reset(policy):
+        experiment.measure({"Q00": np.array([0.3], dtype=np.complex128)})
+
+    [shot] = sync_sweep.shots
+    assert shot.pulse_schedule.get_sampled_sequence("Q00") == pytest.approx([0.3, 0])
+    assert shot.capture_schedule.channels["RQ00"][0].start_time == 2.0
+
+
 def test_sequential_reset_keeps_unrelated_frequency_settings(
     experiment, reset_schedule, sync_sweep
 ):
@@ -982,6 +996,25 @@ def test_pair_reset_carrier_conflict_reports_both_frequencies(experiment, policy
         asyncio.run(
             experiment.run_measurement(body, reset=policy, frequencies={"Q00": 4.2})
         )
+
+
+def test_reset_cannot_retune_an_implicit_body_carrier(experiment):
+    """A shared drive must retain its configured carrier unless explicitly overridden."""
+    reset = _body(0.2)
+    reset.set_frequency("Q00", 4.2)
+    experiment.register_reset_schedule("Q00", reset)
+
+    with pytest.raises(ValueError, match=r"Q00.*reset 4\.2 GHz.*experiment 4\.1 GHz"):
+        asyncio.run(experiment.run_measurement(_body(), reset="required"))
+
+    shot, _ = asyncio.run(
+        experiment.run_measurement(_body(), reset="required", frequencies={"Q00": 4.2})
+    )
+    assert shot.pulse_schedule.get_frequency("Q00") == 4.2
+
+    idle = PulseSchedule(["Q00"])
+    shot, _ = asyncio.run(experiment.run_measurement(idle, reset="required"))
+    assert shot.pulse_schedule.get_frequency("Q00") == 4.2
 
 
 def test_reset_preserves_its_calibrated_carrier_after_unit_conversion(

@@ -105,7 +105,27 @@ def test_repeated_updates_cached_duration(repetitions: int) -> None:
     assert arr.cached_duration == original_duration
 
 
-def test_paddded():
+@pytest.mark.parametrize("operation", ["add", "added", "pad", "padded"])
+def test_length_changes_invalidate_cached_duration(operation):
+    """Extending a previously scheduled array updates the next schedule's timing."""
+    array = PulseArray([Arbitrary([0.1])])
+    assert array.cached_duration == dt
+    if operation == "add":
+        array.add(Blank(dt))
+    elif operation == "added":
+        array = array.added(Blank(dt))
+    elif operation == "pad":
+        array.pad(2 * dt)
+    else:
+        array = array.padded(2 * dt)
+
+    with qx.pulse.PulseSchedule() as schedule:
+        schedule.add("Q00", array)
+
+    assert schedule.duration == pytest.approx(2 * dt, abs=1e-12)
+
+
+def test_padded():
     """PulseArray should be padded with zeros."""
     arr = PulseArray([Arbitrary([1, 1]), Arbitrary([2, 2])])
     padded = arr.padded(10 * dt)

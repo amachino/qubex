@@ -92,17 +92,19 @@ class MeasurementScheduleBuilder:
             ]
         )
 
-    @staticmethod
     def _apply_frequency_overrides(
+        self,
         *,
         schedule: PulseSchedule,
+        body: PulseSchedule,
         frequencies: dict[str, float] | None,
         shot_prefix: PulseSchedule | None,
     ) -> None:
         """Apply frequency overrides while preserving calibrated reset carriers."""
-        if frequencies is None:
+        if not frequencies and shot_prefix is None:
             return
 
+        frequencies = dict(frequencies or {})
         known_labels = set(schedule.labels)
         unknown_labels = sorted(set(frequencies) - known_labels)
         if unknown_labels:
@@ -112,6 +114,17 @@ class MeasurementScheduleBuilder:
         reset_carriers = (
             shot_prefix.get_frequencies() if shot_prefix is not None else {}
         )
+        # A shared channel has one carrier for the whole shot. Include the
+        # configured default only if the body actually drives that channel.
+        body_carriers = body.get_frequencies()
+        for label, carrier in reset_carriers.items():
+            if carrier is None or label in frequencies or label not in body_carriers:
+                continue
+            default = self._targets[label].frequency
+            if body_carriers[label] is None and default != carrier:
+                if body.get_sampled_sequence(label).any():
+                    frequencies[label] = default
+
         resolved: dict[str, float] = {}
         for label, frequency in frequencies.items():
             value = float(frequency)
@@ -183,8 +196,12 @@ class MeasurementScheduleBuilder:
                 label for label in schedule.labels if self._targets[label].is_read
             ]
 
+        body = schedule
         if shot_prefix is not None and shot_prefix.labels:
             schedule = self._prepend_shot_prefix(schedule, shot_prefix)
+        elif not final_measurement:
+            # Padding and carrier overrides must not modify a reusable shot body.
+            schedule = schedule.copy()
 
         if final_measurement:
             sequence_duration = schedule.duration
@@ -203,11 +220,9 @@ class MeasurementScheduleBuilder:
                 sequence_duration += (
                     self.constraint_profile.final_readout_guard_duration_ns
                 )
-            schedule.pad(total_duration=sequence_duration, pad_side="right")
-
             with self._empty_schedule(schedule, readout_targets) as ps:
                 ps.call(schedule)
-                ps.barrier()
+                ps.pad(total_duration=sequence_duration)
                 for target in readout_targets:
                     ps.add(
                         target,
@@ -282,7 +297,10 @@ class MeasurementScheduleBuilder:
             schedule = ps_with_pumps
 
         self._apply_frequency_overrides(
-            schedule=schedule, frequencies=frequencies, shot_prefix=shot_prefix
+            schedule=schedule,
+            body=body,
+            frequencies=frequencies,
+            shot_prefix=shot_prefix,
         )
 
         if plot:

@@ -190,6 +190,7 @@ class PulseArray(Waveform):
     def add(self, obj: Waveform | PhaseShift) -> None:
         """Add the given waveform or phase shift to the pulse sequence."""
         self._elements.append(obj)
+        self.reset_cached_duration()
 
     def pad(
         self,
@@ -220,6 +221,7 @@ class PulseArray(Waveform):
             self._elements.insert(0, blank)
         else:
             raise ValueError("pad_side must be either 'right' or 'left'.")
+        self.reset_cached_duration()
 
     def copy(self) -> PulseArray:
         """Return a copy of the pulse array."""
@@ -245,25 +247,12 @@ class PulseArray(Waveform):
             If False, reuse nested waveform objects while detaching the
             pulse-array container.
         """
-        duration = total_duration - self.duration
-        if is_zero_within_sampling_grid(duration, self.sampling_period):
-            duration = 0.0
-        if duration < 0:
-            raise ValueError(
-                f"Total duration ({total_duration}) must be greater than the current duration ({self.duration})."
-            )
         if deepcopy:
-            new_array = copy.deepcopy(self)
+            new_array = self.copy()
         else:
             new_array = copy.copy(self)
-        blank = Blank(duration=duration, sampling_period=self.sampling_period)
-        if pad_side == "right":
-            new_elements = [*new_array._elements, blank]
-        elif pad_side == "left":
-            new_elements = [blank, *new_array._elements]
-        else:
-            raise ValueError("pad_side must be either 'right' or 'left'.")
-        new_array._elements = new_elements
+            new_array._elements = self.elements
+        new_array.pad(total_duration, pad_side)
         return new_array
 
     def scaled(self, scale: float) -> PulseArray:
@@ -302,7 +291,7 @@ class PulseArray(Waveform):
     def added(self, obj: Waveform | PhaseShift) -> PulseArray:
         """Return a copy of the pulse array with the given waveform or phase shift added."""
         new_array = copy.deepcopy(self)
-        new_array._elements.append(obj)
+        new_array.add(obj)
         return new_array
 
     def inverted(self) -> PulseArray:

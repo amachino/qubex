@@ -1455,6 +1455,10 @@ class Experiment:
         Register after configuring the session. A valid registration replaces
         any previous block for the same qubit set. Reconfiguration, reload,
         and disconnection clear all registrations.
+
+        A channel driven by both the reset and the experiment must use the
+        same carrier throughout the shot. The experiment uses the configured
+        carrier unless its schedule or a frequency override specifies one.
         """
         self.measurement_service.register_reset_schedule(targets, schedule)
 
