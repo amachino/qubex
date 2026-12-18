@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_N_SHOTS = 2048
 _DEFAULT_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
 _MIN_DRIVEN_POINTS = 4
+_MIN_FINE_FIT_POINTS = 5
 
 
 class _UnresolvedCalibration(ValueError):
@@ -321,39 +322,76 @@ class _CalibrationAcquisition:
                     )
 
 
-def _peak_index(sweep: _Sweep, column: int, stage: str, *, dip: bool = False) -> int:
-    """Require an interior peak distinguishable from both sides of the sweep."""
+def _peak_index(
+    sweep: _Sweep,
+    column: int,
+    stage: str,
+    *,
+    dip: bool = False,
+    allow_boundary: bool = False,
+) -> int:
+    """Require a peak that differs significantly from each measured side."""
     signal = sweep.populations[:, column]
     score = -signal if dip else signal
     peak = int(np.argmax(score))
-    if not 0 < peak < score.size - 1:
+    if not allow_boundary and not 0 < peak < score.size - 1:
         raise _UnresolvedCalibration(f"{stage}: maximum is at the sweep boundary.")
 
-    left = int(np.argmin(score[:peak]))
-    right = peak + 1 + int(np.argmin(score[peak + 1 :]))
     errors = sweep.standard_error[:, column]
-    for shoulder in (left, right):
+    for start, stop in ((0, peak), (peak + 1, score.size)):
+        if start == stop:
+            continue
+        shoulder = start + int(np.argmin(score[start:stop]))
         noise = np.hypot(errors[peak], errors[shoulder])
         if score[peak] - score[shoulder] <= max(2.0 * noise, 1e-8):
             raise _UnresolvedCalibration(f"{stage}: peak contrast is unresolved.")
     return peak
 
 
-def _quadratic_center(sweep: _Sweep, index: int, column: int, stage: str) -> float:
-    """Interpolate a population peak using up to five nearby measured samples."""
-    x = sweep.x
-    window = slice(max(index - 2, 0), index + 3)
-    reference = x[index]
-    dx = (x[window] - reference) * 1e3
-    curvature, slope, offset = np.polyfit(dx, sweep.populations[window, column], 2)
-    if curvature >= 0:
-        raise _UnresolvedCalibration(f"{stage}: no downward curvature at the peak.")
-    center = reference - slope / (2 * curvature) * 1e-3
-    if not x[index - 1] < center < x[index + 1]:
-        raise _UnresolvedCalibration(f"{stage}: fitted peak is outside its bracket.")
-    fine = np.linspace(dx[0], dx[-1], 101)
-    sweep.fit = (reference + fine * 1e-3, np.polyval((curvature, slope, offset), fine))
-    return float(center)
+def _peak_region(
+    population: NDArray[np.float64], peak: int, minimum: float
+) -> tuple[int, int]:
+    """Return half-open bounds for the contiguous samples at or above the threshold."""
+    start, stop = peak, peak + 1
+    while start > 0 and population[start - 1] >= minimum:
+        start -= 1
+    while stop < population.size and population[stop] >= minimum:
+        stop += 1
+    return start, stop
+
+
+def _fine_peak_frequency(sweep: _Sweep, column: int, stage: str) -> float:
+    """Select an in-window fitted frequency or a measured point near the peak."""
+    frequencies = sweep.x
+    population = sweep.populations[:, column]
+    peak = _peak_index(sweep, column, stage, allow_boundary=True)
+    peak_population = float(population[peak])
+
+    start, stop = _peak_region(population, peak, 0.8 * peak_population)
+    if stop - start < _MIN_FINE_FIT_POINTS:
+        start = min(
+            max(0, peak - _MIN_FINE_FIT_POINTS // 2),
+            len(frequencies) - _MIN_FINE_FIT_POINTS,
+        )
+        stop = start + _MIN_FINE_FIT_POINTS
+    reference = frequencies[peak]
+    dx = (frequencies[start:stop] - reference) * 1e3
+    # Subtract the peak so an exactly flat window gives zero curvature.
+    relative_population = population[start:stop] - peak_population
+    curvature, slope, intercept = np.polyfit(dx, relative_population, 2)
+    if curvature < 0:
+        center = -slope / (2 * curvature)
+        if dx[0] <= center <= dx[-1]:
+            fit_x = np.linspace(dx[0], dx[-1], 101)
+            fit_y = peak_population + np.polyval((curvature, slope, intercept), fit_x)
+            sweep.fit = (reference + fit_x * 1e-3, fit_y)
+            return float(reference + center * 1e-3)
+
+    start, stop = _peak_region(population, peak, peak_population - 0.02)
+    candidates = frequencies[start:stop]
+    midpoint = (candidates[0] + candidates[-1]) / 2
+    nearest = np.argmin(np.abs(candidates - midpoint))
+    return float(candidates[nearest])
 
 
 def _decay_time(sweep: _Sweep, column: int, stage: str) -> float:

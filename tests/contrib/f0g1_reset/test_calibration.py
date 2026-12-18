@@ -61,6 +61,7 @@ def session(monkeypatch):
         batches=[],
         no_ef_peak=False,
         f0g1_tau=480,
+        f0g1_fine_ground=None,
         maximum_rabi_ghz=0.5,
         ef_coarse_center=3.7890,
         ef_fine_ground=None,
@@ -154,6 +155,8 @@ def session(monkeypatch):
                 pg = 0.02 + 0.90 * (1 - np.exp(-t / state.f0g1_tau)) * peak
                 if t == 0 and progress_label == "f0g1 decay":
                     pg = 0.12
+                if progress_label == "f0g1 fine" and state.f0g1_fine_ground is not None:
+                    pg = state.f0g1_fine_ground[int(name)]
                 pe = 0.02
             fits[name] = {
                 target: SimpleNamespace(
@@ -542,6 +545,110 @@ def test_decay_requires_four_distinct_positive_durations(session, shown_stages):
         "f0g1 fine",
     ]
     assert shown_stages == [("f0g1_coarse", 1, False), ("f0g1_fine", 2, True)]
+
+
+def test_f0g1_fine_fit_uses_the_contiguous_high_population_region(session):
+    """Fit the broad Q084 peak beyond the immediate neighbors of its sampled maximum."""
+    # Rounded populations from the Q084 fine sweep, with a 1 MHz step.
+    session.state.f0g1_fine_ground = [
+        0.35524,
+        0.36108,
+        0.38930,
+        0.41981,
+        0.46357,
+        0.47015,
+        0.49692,
+        0.51854,
+        0.54624,
+        0.56244,
+        0.56097,
+        0.56616,
+        0.57241,
+        0.56613,
+        0.57209,
+        0.54961,
+        0.56029,
+        0.54478,
+        0.51347,
+        0.50725,
+        0.50337,
+    ]
+    result = calibrate_f0g1_drive(
+        session.exp, "Q064", f0g1_fine_offsets_ghz=np.arange(-10, 11) / 1000, plot=False
+    )
+
+    assert result.success, result.message
+    fine = result.sweeps["f0g1_fine"]
+    assert fine.fit is not None
+    np.testing.assert_allclose(
+        fine.fit[0][[0, -1]], fine.x[[4, 20]], rtol=0, atol=1e-12
+    )
+    assert result.frequency_ghz == pytest.approx(fine.x[12] + 0.00069050, abs=1e-8)
+
+
+def test_f0g1_fine_prefers_the_high_population_region_when_it_has_five_points(session):
+    """When both windows have five samples, keep the five above the threshold."""
+    session.state.f0g1_fine_ground = [
+        0.18,
+        0.30,
+        0.49,
+        0.56,
+        0.55,
+        0.53,
+        0.48,
+        0.37,
+        0.28,
+    ]
+    result = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
+
+    assert result.success, result.message
+    fine = result.sweeps["f0g1_fine"]
+    assert fine.fit is not None
+    np.testing.assert_allclose(fine.fit[0][[0, -1]], fine.x[[2, 6]], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("ground", "offset_from_edge_ghz", "used_fit"),
+    [
+        ([0.15, 0.23, 0.31, 0.42, 0.50, 0.59, 0.63, 0.60, 0.64], -0.001208824, True),
+        ([0.15, 0.20, 0.588, 0.43, 0.53, 0.55, 0.582, 0.592, 0.60], -0.0015, False),
+        ([0.03, 0.08, 0.13, 0.18, 0.23, 0.28, 0.36, 0.46, 0.60], 0.0, False),
+    ],
+    ids=["interior-vertex", "vertex-outside-window", "upward-fit"],
+)
+def test_f0g1_fine_can_resolve_a_peak_at_the_sweep_edge(
+    session, ground, offset_from_edge_ghz, used_fit
+):
+    """Use a valid in-window vertex or a measured point from the top of an edge peak."""
+    session.state.f0g1_fine_ground = ground
+    result = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
+
+    assert result.success, result.message
+    fine = result.sweeps["f0g1_fine"]
+    assert (fine.fit is not None) is used_fit
+    assert result.frequency_ghz == pytest.approx(
+        fine.x[-1] + offset_from_edge_ghz, abs=1e-8
+    )
+    schedule = session.state.batches[2][1]["1"]
+    assert session.tone(schedule, "Q064-f0g1")[0] == pytest.approx(
+        result.frequency_ghz, abs=1e-12
+    )
+
+
+@pytest.mark.parametrize(
+    "ground",
+    [[0.50] * 8 + [0.501], [0.30, 0.39, 0.42, 0.46, 0.50, 0.51, 0.505, 0.507, 0.503]],
+    ids=["flat-at-edge", "unresolved-right-flank"],
+)
+def test_f0g1_fine_rejects_unresolved_contrast(session, ground):
+    """Require a significant drop on each measured side of the peak."""
+    session.state.f0g1_fine_ground = ground
+    result = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
+
+    assert result.failed_stage == "f0g1_fine"
+    assert result.message is not None
+    assert "contrast is unresolved" in result.message
+    assert result.frequency_ghz is None
 
 
 @pytest.mark.parametrize(

@@ -15,13 +15,14 @@ from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentSpec
 from qubex.contrib.experiment._reset.calibration import (
     _DEFAULT_N_SHOTS,
+    _MIN_FINE_FIT_POINTS,
     _CalibrationAcquisition,
     _decay_factors,
     _decay_time,
+    _fine_peak_frequency,
     _grid,
     _peak_index,
     _positive,
-    _quadratic_center,
     _resolve_drive_amplitude,
     _Sweep,
     _sweep_figures,
@@ -200,6 +201,11 @@ def calibrate_g0e1_reset(
         Offsets from the coarse reference and from the coarse peak, respectively.
         Coarse offsets default to -75 to +15 MHz in 6 MHz steps. Fine offsets
         default to ±9 MHz in 1.5 MHz steps.
+        The fine fit uses the contiguous region around the e-population peak
+        at or above 80% of its value. If this region has fewer than five samples,
+        use a five-sample window around the peak. If the fit has no maximum
+        inside its window, use the measured frequency nearest the center of the
+        contiguous region within two percentage points of the peak.
     g0e1_coarse_duration_ns : float, optional
         Coarse pulse duration in ns, including both ramps. Defaults to 256 ns.
     g0e1_fine_target_population, g0e1_fine_duration_bounds_ns : float, tuple or None, optional
@@ -240,7 +246,9 @@ def calibrate_g0e1_reset(
     if fine_target >= 1:
         raise ValueError("g0e1_fine_target_population must be between zero and one.")
     coarse_offsets = _grid("g0e1_coarse_offsets_ghz", g0e1_coarse_offsets_ghz)
-    fine_offsets = _grid("g0e1_fine_offsets_ghz", g0e1_fine_offsets_ghz, 5)
+    fine_offsets = _grid(
+        "g0e1_fine_offsets_ghz", g0e1_fine_offsets_ghz, _MIN_FINE_FIT_POINTS
+    )
     factors = _decay_factors("g0e1_decay_duration_factors", g0e1_decay_duration_factors)
 
     backend, ge, reset_label = _configured_reset_target(exp, target)
@@ -342,8 +350,7 @@ def calibrate_g0e1_reset(
                 coarse.x[peak] + fine_offsets,
                 duration,
             )
-            peak = _peak_index(fine, _E_POPULATION, stage)
-            frequency = _quadratic_center(fine, peak, _E_POPULATION, stage)
+            frequency = _fine_peak_frequency(fine, _E_POPULATION, stage)
         data["g0e1_frequency_ghz"] = frequency
         stage = "g0e1_decay"
         decay_tone = _calibrated_reset_tone(

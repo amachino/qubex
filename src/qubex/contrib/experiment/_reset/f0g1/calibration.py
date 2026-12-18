@@ -15,13 +15,14 @@ from scipy.optimize import curve_fit
 
 from qubex.contrib.experiment._reset.calibration import (
     _DEFAULT_N_SHOTS,
+    _MIN_FINE_FIT_POINTS,
     _CalibrationAcquisition,
     _decay_factors,
     _decay_time,
+    _fine_peak_frequency,
     _grid,
     _peak_index,
     _positive,
-    _quadratic_center,
     _resolve_drive_amplitude,
     _Sweep,
     _sweep_figures,
@@ -241,7 +242,7 @@ def _find_f0g1_frequency(
         fine = run.frequency_sweep(
             stage, "f", (), tone, coarse.x[peak] + fine_offsets, duration
         )
-        frequency = _quadratic_center(fine, _peak_index(fine, 0, stage), 0, stage)
+        frequency = _fine_peak_frequency(fine, 0, stage)
     return frequency, duration
 
 
@@ -311,6 +312,11 @@ def calibrate_f0g1_drive(
         Offsets relative to the coarse reference and to the coarse peak, respectively.
         The default coarse sweep spans ±60 MHz in 6 MHz steps. The default
         fine sweep spans ±6 MHz in 1.5 MHz steps.
+        The fine fit uses the contiguous region around the ground population peak
+        at or above 80% of its value. If this region has fewer than five samples,
+        use a five-sample window around the peak. If the fit has no maximum
+        inside its window, use the measured frequency nearest the center of the
+        contiguous region within two percentage points of the peak.
     f0g1_coarse_duration_ns : float
         Coarse pulse duration including the ramps. Defaults to 256 ns.
     f0g1_fine_target_population, f0g1_fine_duration_bounds_ns : float, tuple or None
@@ -347,7 +353,9 @@ def calibrate_f0g1_drive(
     if _positive("f0g1_fine_target_population", f0g1_fine_target_population) >= 1:
         raise ValueError("f0g1_fine_target_population must be between zero and one.")
     coarse_offsets = _grid("f0g1_coarse_offsets_ghz", f0g1_coarse_offsets_ghz)
-    fine_offsets = _grid("f0g1_fine_offsets_ghz", f0g1_fine_offsets_ghz, 5)
+    fine_offsets = _grid(
+        "f0g1_fine_offsets_ghz", f0g1_fine_offsets_ghz, _MIN_FINE_FIT_POINTS
+    )
     factors = _decay_factors("f0g1_decay_duration_factors", f0g1_decay_duration_factors)
 
     _validate_diagnostic_carriers(exp, [target], extra_channels=(f"{target}-f0g1",))

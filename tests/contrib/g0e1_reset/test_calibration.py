@@ -245,6 +245,99 @@ def test_calibration_saves_frequency_and_ten_decay_times(
 
 
 @pytest.mark.parametrize(
+    ("fine_population", "expected_frequency", "fit_window"),
+    [
+        (
+            [
+                0.30,
+                0.37,
+                0.49,
+                0.54624,
+                0.56244,
+                0.56097,
+                0.56616,
+                0.57241,
+                0.56613,
+                0.57209,
+                0.54961,
+                0.56029,
+                0.44,
+            ],
+            5.593261117,
+            (2, 11),
+        ),
+        ([0.20] + [0.50] * 7 + [0.20] * 5, 5.588, None),
+        (
+            [
+                0.11,
+                0.12,
+                0.13,
+                0.14,
+                0.15,
+                0.20,
+                0.588,
+                0.43,
+                0.53,
+                0.55,
+                0.582,
+                0.592,
+                0.60,
+            ],
+            5.5985,
+            None,
+        ),
+    ],
+    ids=["broad-interior-peak", "flat-peak", "measured-edge-peak"],
+)
+def test_calibration_uses_the_selected_fine_frequency_for_decay(
+    calibration_session,
+    monkeypatch,
+    tmp_path,
+    fine_population,
+    expected_frequency,
+    fit_window,
+):
+    """Pass the fitted or measured e-population peak frequency to the decay sweep."""
+    acquired = {"Q00": GefPopulationCalibration("Q00", np.zeros((3, 5)), {}, {}, 10)}
+
+    def measure(exp, *, sequences, progress_label, **_):
+        if progress_label == "g0e1 coarse":
+            offsets = np.arange(len(sequences)) - 11
+            population = 0.1 + 0.7 * np.exp(-0.5 * (offsets / 2) ** 2)
+        elif progress_label == "g0e1 fine":
+            population = fine_population
+        else:
+            assert progress_label == "g0e1 decay"
+            for schedule in sequences.values():
+                assert schedule.get_frequency("Q00-g0e1") == pytest.approx(
+                    expected_frequency, abs=1e-8
+                )
+            durations = np.array(
+                [schedule.duration - 256 for schedule in sequences.values()]
+            )
+            population = 0.1 + 0.72 * (1 - np.exp(-durations / 150))
+        return _gef_result(sequences, population, acquired)
+
+    monkeypatch.setattr(acquisition, "measure_gef_populations", measure)
+    result = calibrate_g0e1_reset(
+        calibration_session, "Q00", path=tmp_path / "reset.yaml", plot=False
+    )
+
+    assert result.data["success"] is True, result.data["message"]
+    assert result.data["g0e1_frequency_ghz"] == pytest.approx(
+        expected_frequency, abs=1e-8
+    )
+    fine = result.data["sweeps"]["g0e1_fine"]
+    if fit_window is None:
+        assert fine.fit is None
+    else:
+        assert fine.fit is not None
+        np.testing.assert_allclose(
+            fine.fit[0][[0, -1]], fine.x[list(fit_window)], rtol=0, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize(
     ("options", "conversion_error", "message"),
     [
         (
