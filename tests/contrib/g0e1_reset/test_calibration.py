@@ -267,6 +267,8 @@ def test_calibration_saves_frequency_and_ten_decay_times(
             (2, 11),
         ),
         ([0.20] + [0.50] * 7 + [0.20] * 5, 5.588, None),
+        ([0.50] * 5 + [0.20] * 8, 5.585, None),
+        ([0.20] * 8 + [0.50] * 5, 5.597, None),
         (
             [
                 0.11,
@@ -287,7 +289,13 @@ def test_calibration_saves_frequency_and_ten_decay_times(
             None,
         ),
     ],
-    ids=["broad-interior-peak", "flat-peak", "measured-edge-peak"],
+    ids=[
+        "broad-interior-peak",
+        "flat-peak",
+        "flat-left-edge",
+        "flat-right-edge",
+        "measured-edge-peak",
+    ],
 )
 def test_calibration_uses_the_selected_fine_frequency_for_decay(
     calibration_session,

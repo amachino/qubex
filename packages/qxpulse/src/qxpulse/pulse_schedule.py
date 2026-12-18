@@ -227,12 +227,10 @@ class PulseSchedule:
         >>> with PulseSchedule() as ps:
         ...     ps.add("Q01", FlatTop(duration=30, amplitude=1, tau=10))
         """
-        sampling_period = obj.sampling_period if isinstance(obj, Waveform) else None
-        self._add_channels_if_not_exist([label], sampling_period=sampling_period)
+        self._add_channels_if_not_exist([label], source=obj)
         sequence = self._channels[label].sequence
-        if isinstance(obj, Waveform):
-            # A predeclared label or a frame shift does not establish a sample grid.
-            if not self._offsets[label] and obj.cached_duration:
+        if isinstance(obj, Waveform) and obj.cached_duration:
+            if not self._offsets[label]:
                 sequence._sampling_period = obj.sampling_period
             self._offsets[label] += obj.cached_duration
         sequence.add(obj)
@@ -306,9 +304,7 @@ class PulseSchedule:
 
         sequences = schedule.get_sequences(copy=copy)
         for label, sequence in sequences.items():
-            self._add_channels_if_not_exist(
-                [label], sampling_period=sequence.sampling_period
-            )
+            self._add_channels_if_not_exist([label], source=sequence)
         self.barrier(schedule.labels)
         for label, sequence in sequences.items():
             self.add(label, sequence)
@@ -993,8 +989,14 @@ class PulseSchedule:
         return self._offsets[label]
 
     def _add_channels_if_not_exist(
-        self, labels: list[str], *, sampling_period: float | None = None
+        self, labels: list[str], *, source: Waveform | PhaseShift | None = None
     ) -> None:
+        # Empty waveforms and frame shifts inherit the grid of the preceding delay.
+        sampling_period = None
+        if isinstance(source, Waveform) and (
+            source.cached_duration or not self._global_offset
+        ):
+            sampling_period = source.sampling_period
         for label in labels:
             if label in self._channels:
                 continue

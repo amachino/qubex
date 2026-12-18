@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import plotly.graph_objects as go
-from qxpulse import PulseSchedule
 from qxvisualizer.figure import DEFAULT_TEMPLATE, make_figure, show_figure
 
 from .style import COLORS
 
 if TYPE_CHECKING:
-    from qubex.measurement.models.capture_schedule import Capture
     from qubex.measurement.models.measurement_schedule import MeasurementSchedule
 
 MEASUREMENT_SCHEDULE_DEFAULT_WIDTH = 900
@@ -36,66 +33,18 @@ _SEQUENCER_WAVEFORM_FILL_COLOR = "#6A88A8"
 _SEQUENCER_WAVEFORM_LINE_COLOR = "#48657F"
 
 
-def _prepare_schedule_for_plot(
-    schedule: MeasurementSchedule,
-    *,
-    hide_workaround_capture: bool,
-) -> MeasurementSchedule:
-    """Return a plotting-safe schedule copy with optional workaround trimming."""
-    from qubex.measurement.models.capture_schedule import Capture, CaptureSchedule
-
-    prepared = deepcopy(schedule)
-    if not hide_workaround_capture:
-        return prepared
-
-    captures = prepared.capture_schedule.captures
-    has_workaround_capture = any(
-        getattr(capture, "is_workaround", False) for capture in captures
-    )
-    if not has_workaround_capture:
-        return prepared
-
-    non_workaround_starts = [
-        float(capture.start_time)
-        for capture in captures
-        if not getattr(capture, "is_workaround", False)
-    ]
-    time_offset = min(non_workaround_starts) if non_workaround_starts else 0.0
-
-    shifted_captures: list[Capture] = [
-        Capture(
-            channels=list(capture.channels),
-            start_time=float(capture.start_time) - time_offset,
-            duration=float(capture.duration),
-            is_workaround=False,
-        )
-        for capture in captures
-        if not getattr(capture, "is_workaround", False)
-    ]
-    prepared = prepared.model_copy(
-        update={
-            "capture_schedule": CaptureSchedule(captures=shifted_captures),
-        }
-    )
-
-    if time_offset <= 0.0:
-        return prepared
-
-    sequences = prepared.pulse_schedule.get_sequences(copy=False)
-    if not sequences:
-        return prepared
-    sample_period = float(next(iter(sequences.values())).SAMPLING_PERIOD)
-    trim_samples = max(0, round(time_offset / sample_period))
-    if trim_samples == 0:
-        return prepared
-
-    sampled_sequences = prepared.pulse_schedule.get_sampled_sequences(copy=True)
-    trimmed_waveforms = {
-        label: values[trim_samples:] for label, values in sampled_sequences.items()
-    }
-    trimmed_schedule = PulseSchedule.from_waveforms(trimmed_waveforms)
-    trimmed_schedule.set_frequencies(prepared.pulse_schedule.get_frequencies())
-    return prepared.model_copy(update={"pulse_schedule": trimmed_schedule})
+def _workaround_time_offset(schedule: MeasurementSchedule) -> float:
+    """Trim only idle time before the first drive or visible capture."""
+    captures = schedule.capture_schedule.captures
+    if not any(capture.is_workaround for capture in captures):
+        return 0.0
+    starts = [capture.start_time for capture in captures if not capture.is_workaround]
+    pulses = schedule.pulse_schedule
+    for label, ranges in pulses.get_pulse_ranges().items():
+        if ranges:
+            period = pulses.get_sequence(label, copy=False).sampling_period
+            starts.append(ranges[0].start * period)
+    return max(0.0, min(starts, default=0.0))
 
 
 def _x_axis_reference(index: int) -> str:
@@ -127,10 +76,7 @@ def make_measurement_schedule_figure(
     template: str = DEFAULT_TEMPLATE,
 ) -> go.Figure:
     """Build a measurement-schedule figure with pulse and capture overlays."""
-    schedule = _prepare_schedule_for_plot(
-        schedule,
-        hide_workaround_capture=hide_workaround_capture,
-    )
+    time_offset = _workaround_time_offset(schedule) if hide_workaround_capture else 0.0
     pulse_schedule = schedule.pulse_schedule
     sequences = pulse_schedule.get_sequences(copy=False)
     blank_ranges = pulse_schedule.get_blank_ranges()
@@ -150,19 +96,19 @@ def make_measurement_schedule_figure(
     blank_legend_added = False
     capture_legend_added = False
     for row_index, (label, sequence) in enumerate(sequences.items(), start=1):
-        if sequence.length == 0:
+        period = sequence.sampling_period
+        trim = round(time_offset / period)
+        if sequence.length <= trim:
             times = np.array([0.0], dtype=np.float64)
             real = np.array([0.0], dtype=np.float64)
             imag = np.array([0.0], dtype=np.float64)
             phase = np.array([0.0], dtype=np.float64)
         else:
-            times = np.append(
-                sequence.times, sequence.times[-1] + sequence.SAMPLING_PERIOD
-            )
-            values = sequence.get_values(apply_frame_shifts=show_physical_pulse)
+            times = np.arange(sequence.length - trim + 1) * period
+            values = sequence.get_values(apply_frame_shifts=show_physical_pulse)[trim:]
             real = np.append(np.real(values), np.real(values)[-1])
             imag = np.append(np.imag(values), np.imag(values)[-1])
-            phase = -np.append(sequence.frame_shifts, sequence.final_frame_shift)
+            phase = -np.append(sequence.frame_shifts[trim:], sequence.final_frame_shift)
             phase = (phase + np.pi) % (2 * np.pi) - np.pi
 
         if n_samples is not None and len(times) > n_samples:
@@ -221,12 +167,14 @@ def make_measurement_schedule_figure(
                 secondary_y=True,
             )
 
-        channel_blank_ranges = blank_ranges.get(label, [])
+        channel_blank_ranges = [
+            rng for rng in blank_ranges[label] if rng and rng.stop > trim
+        ]
         for blank_range in channel_blank_ranges:
             x_ref = _x_axis_reference(row_index)
             y_ref = f"{_primary_y_axis_reference(row_index)} domain"
-            blank_start = float(blank_range.start * sequence.SAMPLING_PERIOD)
-            blank_end = float(blank_range.stop * sequence.SAMPLING_PERIOD)
+            blank_start = max(0, blank_range.start - trim) * period
+            blank_end = (blank_range.stop - trim) * period
             figure.add_shape(
                 type="rect",
                 xref=x_ref,
@@ -261,14 +209,18 @@ def make_measurement_schedule_figure(
             blank_legend_added = True
 
         captures = sorted(
-            schedule.capture_schedule.channels.get(label, []),
+            (
+                window
+                for window in schedule.capture_schedule.channels.get(label, [])
+                if not (hide_workaround_capture and window.is_workaround)
+            ),
             key=lambda capture: capture.start_time,
         )
         for capture_index, capture in enumerate(captures):
             x_ref = _x_axis_reference(row_index)
             y_ref = f"{_primary_y_axis_reference(row_index)} domain"
-            capture_start = float(capture.start_time)
-            capture_end = float(capture.start_time + capture.duration)
+            capture_start = capture.start_time - time_offset
+            capture_end = capture_start + capture.duration
             figure.add_shape(
                 type="rect",
                 xref=x_ref,

@@ -40,13 +40,28 @@ _TARGET_STATES = ("g", "e")
 _DEFAULT_PAIR_EVALUATION_SHOTS = 4 * _DEFAULT_N_SHOTS
 
 
+def _pair_cr_label(control_qubit: str, target_qubit: str) -> str:
+    """Return the directional CR label for a distinct pair."""
+    if control_qubit == target_qubit:
+        raise ValueError("A pair reset requires distinct control and target qubits.")
+    return f"{control_qubit}-{target_qubit}"
+
+
 def _build_native_ecr(
     exp: Experiment,
     control_qubit: str,
     target_qubit: str,
+    cr_label: str,
 ) -> PulseSchedule:
     """Build one echoed ZX90 block up to the last CR lobe."""
-    cr_label = f"{control_qubit}-{target_qubit}"
+    cr_target = exp.targets.get(cr_label)
+    if (
+        cr_target is None
+        or not cr_target.is_cr
+        or exp.ctx.resolve_2q_qubits(cr_label) != (control_qubit, target_qubit)
+    ):
+        raise ValueError(f"No configured CR channel for {cr_label!r}.")
+
     calibration = exp.ctx.calib_note.get_cr_param(
         cr_label, valid_days=exp.ctx.calibration_valid_days
     )
@@ -59,10 +74,25 @@ def _build_native_ecr(
         exp.ctx.measurement.sampling_period,
     )
     amplitude = calibration["cr_amplitude"]
-    if duration <= 0 or amplitude == 0 or not math.isfinite(amplitude):
+    ramptime = calibration["ramptime"]
+    pulse_parameters = (
+        ramptime,
+        amplitude,
+        calibration["cr_phase"],
+        calibration["cr_beta"],
+        calibration["cancel_amplitude"],
+        calibration["cancel_phase"],
+        calibration["cancel_beta"],
+        calibration["rotary_amplitude"],
+    )
+    if not all(math.isfinite(value) for value in pulse_parameters):
+        raise ValueError(
+            f"ZX90 calibration for {cr_label!r} requires finite pulse parameters."
+        )
+    if duration <= 0 or ramptime < 0 or amplitude == 0:
         raise ValueError(
             f"ZX90 calibration for {cr_label!r} needs a positive CR duration "
-            "and a finite nonzero CR amplitude."
+            "with nonnegative ramp time and a nonzero CR amplitude."
         )
 
     # Match the compensation tone used by PulseService.zx90.
@@ -75,7 +105,7 @@ def _build_native_ecr(
         target_qubit=target_qubit,
         cr_amplitude=amplitude,
         cr_duration=duration,
-        cr_ramptime=calibration["ramptime"],
+        cr_ramptime=ramptime,
         cr_phase=calibration["cr_phase"],
         cr_beta=calibration["cr_beta"],
         cancel_amplitude=np.abs(cancel),
@@ -123,18 +153,8 @@ def prepare_f0g1_pair_reset(
     -----
     The state transfer operates in the target qubit's g/e subspace.
     """
-    if control_qubit == target_qubit:
-        raise ValueError("A pair reset requires distinct control and target qubits.")
-    cr_label = f"{control_qubit}-{target_qubit}"
-    cr_target = exp.targets.get(cr_label)
-    if (
-        cr_target is None
-        or not cr_target.is_cr
-        or exp.ctx.resolve_2q_qubits(cr_label) != (control_qubit, target_qubit)
-    ):
-        raise ValueError(f"No configured CR channel for {cr_label!r}.")
-
-    native_ecr = _build_native_ecr(exp, control_qubit, target_qubit)
+    cr_label = _pair_cr_label(control_qubit, target_qubit)
+    native_ecr = _build_native_ecr(exp, control_qubit, target_qubit, cr_label)
     y90 = exp.pulse.y90(control_qubit)
     x90 = exp.pulse.x90(control_qubit)
     reset = prepare_f0g1_reset(exp, control_qubit, path=path)
@@ -187,34 +207,35 @@ def _pair_preparations(
     return preparations
 
 
+def _population_text(fit: GefPopulationFit) -> str:
+    """Format the excited-state populations with their individual standard errors."""
+    _, e, f = fit.population
+    _, e_error, f_error = fit.population_standard_error
+    return f"e {e:.2%} ± {e_error:.2%}<br>f {f:.2%} ± {f_error:.2%}"
+
+
 def _residual_excitation_figure(
     control_qubit: str,
     target_qubit: str,
     residual_excitation: Mapping[str, NDArray[np.float64]],
-    standard_error: Mapping[str, NDArray[np.float64]],
+    grids: Mapping[str, list[list[GefPopulationFit]]],
 ) -> go.Figure:
     """Show both marginal excitation matrices with a common color scale."""
     figure = make_subplots(
         rows=1,
         cols=2,
+        shared_yaxes=True,
+        horizontal_spacing=0.03,
         subplot_titles=(f"Control {control_qubit}", f"Target {target_qubit}"),
     )
     for column, qubit in enumerate((control_qubit, target_qubit), start=1):
-        values = residual_excitation[qubit]
-        errors = standard_error[qubit]
-        text = [
-            [
-                f"{value:.2%}<br>± {error:.2%}"
-                for value, error in zip(row, error_row, strict=True)
-            ]
-            for row, error_row in zip(values, errors, strict=True)
-        ]
         figure.add_trace(
             go.Heatmap(
-                z=values,
+                z=residual_excitation[qubit],
                 x=_CONTROL_STATES,
                 y=_TARGET_STATES,
-                text=text,
+                text=[[_population_text(fit) for fit in row] for row in grids[qubit]],
+                textfont_size=11,
                 texttemplate="%{text}",
                 coloraxis="coloraxis",
                 hovertemplate=(
@@ -226,17 +247,23 @@ def _residual_excitation_figure(
             col=column,
         )
     figure.update_xaxes(title_text="Initial control state")
-    figure.update_yaxes(title_text="Initial target state", autorange="reversed")
+    figure.update_yaxes(autorange="reversed")
+    figure.update_yaxes(title_text="Initial target state", row=1, col=1)
     figure.update_layout(
-        title="Pair reset residual excitation (estimate ± standard error)",
+        title="Pair reset residual excitation",
+        width=880,
+        height=270,
+        margin=dict(l=50, r=10, t=70, b=45),
         template="plotly_white",
         coloraxis={
             "colorscale": "Blues",
             "cmin": 0.0,
             "cmax": 0.1,
             "colorbar": {
-                "title": "P(e) + P(f)<br>(saturated ≥ 10%)",
-                "tickformat": ".0%",
+                "title": "P(e) + P(f)",
+                "thickness": 14,
+                "tickvals": [0, 0.02, 0.04, 0.06, 0.08, 0.1],
+                "ticktext": ["0%", "2%", "4%", "6%", "8%", "≥10%"],
             },
         },
     )
@@ -287,12 +314,15 @@ def evaluate_f0g1_pair_reset(
         Per-qubit marginal GEF populations and residual excitation with analytic
         standard errors conditional on the GEF calibration. Matrix rows are
         target preparations g/e and columns are control preparations g/e/f.
+        Heatmap colors show P(e) + P(f), saturating at 10%. Each cell lists
+        P(e) and P(f) separately with their respective standard errors.
 
     Notes
     -----
     Temporary frequency overrides on the reset tones or the pair's GE, EF,
     readout, or CR channels raise an error before acquisition.
     """
+    cr_label = _pair_cr_label(control_qubit, target_qubit)
     targets = [control_qubit, target_qubit]
     n_shots = _resolve_shot_count(
         n_shots, name="n_shots", default=_DEFAULT_PAIR_EVALUATION_SHOTS
@@ -316,7 +346,7 @@ def evaluate_f0g1_pair_reset(
         extra_channels=(
             f"{control_qubit}-f0g1",
             f"{control_qubit}-ef-reset",
-            f"{control_qubit}-{target_qubit}",
+            cr_label,
         ),
     )
     preparations = _pair_preparations(exp, control_qubit, target_qubit)
@@ -340,6 +370,7 @@ def evaluate_f0g1_pair_reset(
         )
 
     fits = cast(Mapping[str, Mapping[str, GefPopulationFit]], acquisition.data["fits"])
+    grids = {}
     populations = {}
     residual_excitation = {}
     standard_error = {}
@@ -348,6 +379,7 @@ def evaluate_f0g1_pair_reset(
             [fits[f"{control}/{target}"][qubit] for control in _CONTROL_STATES]
             for target in _TARGET_STATES
         ]
+        grids[qubit] = grid
         population = np.asarray([[fit.population for fit in row] for row in grid])
         covariance = np.asarray(
             [[fit.population_covariance for fit in row] for row in grid]
@@ -358,7 +390,7 @@ def evaluate_f0g1_pair_reset(
         standard_error[qubit] = np.sqrt(np.maximum(0.0, variance))
 
     figure = _residual_excitation_figure(
-        control_qubit, target_qubit, residual_excitation, standard_error
+        control_qubit, target_qubit, residual_excitation, grids
     )
     if plot:
         figure.show()

@@ -338,6 +338,8 @@ class MeasurementService:
             )
         if not single_resets:
             return None
+        if len(single_resets) == 1:
+            return next(iter(single_resets.values())).schedule
         return self._parallel_shot_prefix(single_resets)
 
     def _find_reset_registration(
@@ -510,7 +512,7 @@ class MeasurementService:
                 )
             return pulse_schedule
         shot_prefix = self._resolve_shot_prefix(pulse_schedule, policy)
-        if shot_prefix is not None:
+        if policy != "off":
             frequencies = {
                 **self._shot_frequency_overrides(pulse_schedule, shot_prefix),
                 **(frequencies or {}),
@@ -903,7 +905,8 @@ class MeasurementService:
         if plot is None:
             plot = False
 
-        shot_prefix = self._resolve_shot_prefix(schedule, self._resolve_reset_policy())
+        policy = self._resolve_reset_policy()
+        shot_prefix = self._resolve_shot_prefix(schedule, policy)
         if reset_awg_and_capunits:
             self._reset_shot_awg_and_capunits(schedule.labels, shot_prefix)
 
@@ -917,7 +920,7 @@ class MeasurementService:
         with self.ctx.modified_frequencies(frequencies):
             schedule_options = (
                 self._sync_schedule_options(schedule, shot_prefix)
-                if shot_prefix is not None
+                if policy != "off"
                 else {}
             )
             result = self.ctx.measurement.execute(
@@ -1057,12 +1060,10 @@ class MeasurementService:
         reset = self._resolve_reset_policy()
         shot_prefix = self._resolve_shot_prefix(sequence, reset)
         waveforms: PulseSchedule | dict[str, NDArray[np.complex128]]
-        if shot_prefix is not None:
+        if isinstance(sequence, PulseSchedule):
+            waveforms = sequence.get_sampled_sequences() if reset == "off" else sequence
+        elif shot_prefix is not None:
             waveforms = self._prepare_shot_body(sequence)
-        elif isinstance(sequence, PulseSchedule):
-            waveforms = (
-                sequence.copy() if reset == "auto" else sequence.get_sampled_sequences()
-            )
         else:
             waveforms = {
                 target: waveform.values
@@ -1432,7 +1433,6 @@ class MeasurementService:
                 readout_post_margin=readout_post_margin,
                 enable_tqdm=enable_tqdm,
                 deprecated_options=deprecated_options,
-                ordered_qubits=ordered_qubits,
                 signals=signals,
             )
             if plot:
@@ -1463,13 +1463,8 @@ class MeasurementService:
                         reset_awg_and_capunits=False,
                         **deprecated_options,
                     )
-                    for target in ordered_qubits:
-                        if target in result.data:
-                            signals[target].append(result.data[target].kerneled)
                     for target, data in result.data.items():
-                        if target in signals:
-                            continue
-                        signals[target] = [data.kerneled]
+                        signals.setdefault(target, []).append(data.kerneled)
                     if plot:
                         plotter.update(
                             {
@@ -1556,7 +1551,6 @@ class MeasurementService:
         readout_post_margin: float | None,
         enable_tqdm: bool,
         deprecated_options: dict[str, Any],
-        ordered_qubits: list[str],
         signals: dict[str, list[object]],
     ) -> None:
         """Run sweep-parameter execution through the async sweep measurement path."""
@@ -1647,13 +1641,8 @@ class MeasurementService:
 
         for point_result in sweep_result.results:
             result = MeasurementResultConverter.to_measure_result(point_result)
-            for target in ordered_qubits:
-                if target in result.data:
-                    signals[target].append(result.data[target].kerneled)
             for target, data in result.data.items():
-                if target in signals:
-                    continue
-                signals[target] = [data.kerneled]
+                signals.setdefault(target, []).append(data.kerneled)
 
     def _get_sweep_rabi_params(
         self,

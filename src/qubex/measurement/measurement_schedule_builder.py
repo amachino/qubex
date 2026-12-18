@@ -198,6 +198,15 @@ class MeasurementScheduleBuilder:
 
         body = schedule
         if shot_prefix is not None and shot_prefix.labels:
+            # Defer the shared carrier check to _apply_frequency_overrides
+            # when a temporary setting supersedes the body's own frequency.
+            if frequencies:
+                overridden = set(frequencies).intersection(
+                    body.labels, shot_prefix.labels
+                )
+                if any(body.get_frequency(label) is not None for label in overridden):
+                    schedule = body.copy()
+                    schedule.set_frequencies(dict.fromkeys(overridden))
             schedule = self._prepend_shot_prefix(schedule, shot_prefix)
         elif not final_measurement:
             # Padding and carrier overrides must not modify a reusable shot body.

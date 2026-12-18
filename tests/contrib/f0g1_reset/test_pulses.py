@@ -208,12 +208,19 @@ def test_prepare_pair_reset_requires_both_calibrations_before_deployment(
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("duration", 0.0), ("duration", 0.1), ("cr_amplitude", 0.0)],
+    [
+        ("duration", 0.0),
+        ("duration", 0.1),
+        ("cr_amplitude", 0.0),
+        ("cr_phase", np.nan),
+        ("rotary_amplitude", np.nan),
+        ("ramptime", -1.0),
+    ],
 )
-def test_prepare_pair_reset_rejects_non_driving_zx90_calibration(
+def test_prepare_pair_reset_rejects_invalid_zx90_calibration(
     pair_experiment, reset_entry, tmp_path, field, value
 ):
-    """A stored CR entry must provide a sampled, nonzero ZX90 drive."""
+    """A stored CR entry must provide a finite, nonzero ZX90 drive with valid timing."""
     exp = pair_experiment.exp
     path = _write_reset_file(tmp_path / "f0g1_reset.yaml", reset_entry)
     parameters = exp.ctx.calib_note.get_cr_param.return_value

@@ -334,11 +334,15 @@ def _peak_index(
     signal = sweep.populations[:, column]
     score = -signal if dip else signal
     peak = int(np.argmax(score))
-    if not allow_boundary and not 0 < peak < score.size - 1:
+    # Treat tied maxima as one peak so the contrast check is symmetric at both edges.
+    left, right = _peak_region(score, peak, float(score[peak]))
+    if not allow_boundary and (left == 0 or right == score.size):
         raise _UnresolvedCalibration(f"{stage}: maximum is at the sweep boundary.")
+    if left == 0 and right == score.size:
+        raise _UnresolvedCalibration(f"{stage}: peak contrast is unresolved.")
 
     errors = sweep.standard_error[:, column]
-    for start, stop in ((0, peak), (peak + 1, score.size)):
+    for start, stop in ((0, left), (right, score.size)):
         if start == stop:
             continue
         shoulder = start + int(np.argmin(score[start:stop]))

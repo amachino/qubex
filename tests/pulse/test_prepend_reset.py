@@ -223,6 +223,25 @@ def test_composed_reset_keeps_its_grid_when_extending_the_schedule(
     assert schedule.get_sampled_sequence("Q01")[-2:] == pytest.approx([0, 0])
 
 
+@pytest.mark.parametrize("call_block", [False, True])
+def test_empty_waveform_after_reset_inherits_the_composed_grid(monkeypatch, call_block):
+    """An empty waveform cannot change the sample grid for a new channel's delay."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 2.0)
+    reset = PulseSchedule()
+    reset.add("Q00", Arbitrary([0.1], sampling_period=0.4))
+    schedule = prepend_reset(PulseSchedule(), reset=reset)
+
+    if call_block:
+        schedule.call(PulseSchedule(["Q01"]))
+    else:
+        schedule.add("Q01", Blank(0))
+    schedule.add("Q01", Arbitrary([0.2], sampling_period=0.4))
+    schedule.barrier()
+
+    assert schedule.length == 2
+    assert schedule.get_sampled_sequence("Q01") == pytest.approx([0, 0.2], abs=1e-12)
+
+
 def test_prepend_reset_supports_zero_duration_blocks():
     """A label-only body waits for reset and a label-free reset acts as an empty block."""
     body = PulseSchedule(["Q00"])

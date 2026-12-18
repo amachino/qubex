@@ -637,8 +637,12 @@ def test_f0g1_fine_can_resolve_a_peak_at_the_sweep_edge(
 
 @pytest.mark.parametrize(
     "ground",
-    [[0.50] * 8 + [0.501], [0.30, 0.39, 0.42, 0.46, 0.50, 0.51, 0.505, 0.507, 0.503]],
-    ids=["flat-at-edge", "unresolved-right-flank"],
+    [
+        [0.50] * 9,
+        [0.50] * 8 + [0.501],
+        [0.30, 0.39, 0.42, 0.46, 0.50, 0.51, 0.505, 0.507, 0.503],
+    ],
+    ids=["constant", "flat-at-edge", "unresolved-right-flank"],
 )
 def test_f0g1_fine_rejects_unresolved_contrast(session, ground):
     """Require a significant drop on each measured side of the peak."""

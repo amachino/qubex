@@ -74,8 +74,9 @@ def session(monkeypatch):
             for offset, qubit in zip((0, 0.1), targets, strict=True):
                 excited = residual + offset
                 fits[name][qubit] = SimpleNamespace(
-                    population=np.array([1 - excited, excited / 2, excited / 2]),
+                    population=np.array([1 - excited, excited * 0.75, excited * 0.25]),
                     population_covariance=covariance,
+                    population_standard_error=np.sqrt(np.diag(covariance)),
                 )
         return Result(
             data={
@@ -132,8 +133,8 @@ def test_pair_evaluation_batches_end_aligned_preparations(session, tmp_path):
         assert schedule.get_frequency("Q064-f0g1") == pytest.approx(1.6, abs=1e-12)
 
 
-def test_pair_evaluation_plots_marginals_with_covariance_errors(session):
-    """Both heatmaps share the color range and include the propagated errors."""
+def test_pair_evaluation_plots_separate_populations_with_combined_color(session):
+    """Each cell shows separate e and f estimates and errors with color based on the sum."""
     session.exp.ctx.frequency_overrides = {"Q066": 4.2}
     result = evaluate_f0g1_pair_reset(
         session.exp,
@@ -167,7 +168,13 @@ def test_pair_evaluation_plots_marginals_with_covariance_errors(session):
         assert tuple(trace["x"]) == ("g", "e", "f")
         assert tuple(trace["y"]) == ("g", "e")
         assert trace["coloraxis"] == "coloraxis"
-        assert trace["text"][0][0] == f"{expected[0, 0]:.2%}<br>± 3.00%"
+        assert trace["text"] == [
+            [
+                f"e {value * 0.75:.2%} ± 2.00%<br>f {value * 0.25:.2%} ± 3.00%"
+                for value in row
+            ]
+            for row in expected
+        ]
     layout = figure["layout"]
     assert layout["yaxis"]["autorange"] == layout["yaxis2"]["autorange"] == "reversed"
     assert layout["coloraxis"]["cmin"] == 0.0
@@ -185,6 +192,15 @@ def test_pair_evaluation_rejects_temporary_calibrated_carrier_overrides(session,
     with pytest.raises(ValueError, match=rf"temporary.*{label}"):
         evaluate_f0g1_pair_reset(session.exp, "Q064", "Q065", plot=False)
 
+    session.prepare.assert_not_called()
+    session.acquire.assert_not_called()
+
+
+def test_pair_evaluation_rejects_identical_qubits_before_pulse_lookup(session):
+    """An invalid pair fails before looking up any pulse calibration."""
+    session.exp.pulse.x180 = Mock(side_effect=AssertionError("Unexpected pulse lookup"))
+    with pytest.raises(ValueError, match="distinct"):
+        evaluate_f0g1_pair_reset(session.exp, "Q064", "Q064")
     session.prepare.assert_not_called()
     session.acquire.assert_not_called()
 

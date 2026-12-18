@@ -537,6 +537,41 @@ def test_sweep_initializes_both_endpoints_of_a_reset_shot(
     assert len(sync_sweep.shots) == 2
 
 
+@pytest.mark.parametrize("execution", ["sequential", "batch"])
+def test_sweep_collects_every_point_for_preparation_only_qubits(
+    experiment, sync_sweep, monkeypatch, execution
+):
+    """A qubit added by state preparation retains its signal at each sweep point."""
+    experiment.register_reset_schedule(("Q00", "Q01"), _body(0.2))
+    values = iter((0.1j, 0.3j))
+
+    def convert(_, **kwargs):
+        data = {
+            "Q01": SimpleNamespace(kerneled=next(values)),
+            "Q00": SimpleNamespace(kerneled=0.2j),
+        }
+        if execution == "sequential":
+            data = {target: [signal] for target, signal in data.items()}
+        return SimpleNamespace(data=data, mode="avg", config={})
+
+    monkeypatch.setattr(MeasurementResultConverter, "to_measure_result", convert)
+    monkeypatch.setattr(
+        MeasurementResultConverter, "to_multiple_measure_result", convert
+    )
+
+    with experiment.use_reset("required"):
+        result = experiment.sweep_parameter(
+            _body,
+            sweep_range=[0.3, 0.4],
+            initial_states={"Q01": "1"},
+            sweep_execution=execution,
+            plot=False,
+        )
+
+    assert list(result.data) == ["Q00", "Q01"]
+    assert result.data["Q01"].data == pytest.approx([0.1j, 0.3j], abs=1e-12)
+
+
 @pytest.mark.parametrize("sequential", [False, True])
 @pytest.mark.parametrize("override", [None, 4.3])
 def test_auto_without_reset_keeps_body_carrier(
@@ -1015,6 +1050,39 @@ def test_reset_cannot_retune_an_implicit_body_carrier(experiment):
     idle = PulseSchedule(["Q00"])
     shot, _ = asyncio.run(experiment.run_measurement(idle, reset="required"))
     assert shot.pulse_schedule.get_frequency("Q00") == 4.2
+
+
+def test_explicit_carrier_override_can_match_the_registered_reset(experiment):
+    """An explicit override takes precedence over the body's original carrier."""
+    experiment.register_reset_schedule("Q00", _body(0.2))
+    body = _body()
+    body.set_frequency("Q00", 4.2)
+
+    shot, _ = asyncio.run(
+        experiment.run_measurement(body, reset="required", frequencies={"Q00": 4.1})
+    )
+
+    assert shot.pulse_schedule.get_frequency("Q00") == 4.1
+    assert body.get_frequency("Q00") == 4.2
+
+
+@pytest.mark.parametrize("entrypoint", ["execute", "async"])
+def test_auto_without_registration_respects_scoped_carrier(
+    experiment, sync_sweep, entrypoint
+):
+    """An enclosing override applies even when auto finds no registered reset."""
+    body = _body()
+    body.set_frequency("Q00", 4.2)
+
+    with experiment.use_reset("auto"), experiment.modified_frequencies({"Q00": 4.3}):
+        if entrypoint == "execute":
+            experiment.execute(body, final_measurement=True)
+            [shot] = sync_sweep.shots
+        else:
+            shot, _ = asyncio.run(experiment.run_measurement(body))
+
+    assert shot.pulse_schedule.get_frequency("Q00") == 4.3
+    assert body.get_frequency("Q00") == 4.2
 
 
 def test_reset_preserves_its_calibrated_carrier_after_unit_conversion(
