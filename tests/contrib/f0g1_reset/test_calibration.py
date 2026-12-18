@@ -3,6 +3,7 @@
 import os
 import stat
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -62,6 +63,7 @@ def session(monkeypatch):
         f0g1_tau=480,
         maximum_rabi_ghz=0.5,
         ef_coarse_center=3.7890,
+        ef_fine_ground=None,
     )
     monkeypatch.setattr(
         Quel3BackendController,
@@ -144,6 +146,9 @@ def session(monkeypatch):
                 if state.no_ef_peak and not coarse:
                     peak = 0.0
                 pg, pe = 0.02 + 0.75 * peak, 0.93 - 0.78 * peak
+                if not coarse and state.ef_fine_ground is not None:
+                    pg = state.ef_fine_ground(ef_frequency)
+                    pe = 0.95 - pg
             else:
                 peak = np.exp(-0.5 * ((f - 1.6633) / 0.015) ** 2)
                 pg = 0.02 + 0.90 * (1 - np.exp(-t / state.f0g1_tau)) * peak
@@ -279,19 +284,108 @@ def test_full_calibration_saves_a_reusable_reset(
     assert session.tone(coarse["0"], f0g1_tone)[1:] == pytest.approx((256, amplitude))
     assert session.tone(sweeps["ef coarse"]["0"], ef_tone)[1] == pytest.approx(2400)
     assert session.tone(sweeps["ef fine"]["0"], ef_tone)[1] == pytest.approx(2400)
+    ef_fine_spacing = 0.004 / 6
     for stage, tone, expected in (
         ("f0g1 coarse", f0g1_tone, reference + np.linspace(-0.060, 0.060, 21)),
         ("f0g1 fine", f0g1_tone, 1.662 + np.linspace(-0.006, 0.006, 9)),
         ("ef coarse", ef_tone, 3.8 + np.linspace(-0.048, 0.012, 16)),
-        ("ef fine", ef_tone, 3.788 + np.linspace(-0.004, 0.004, 17)),
+        ("ef fine", ef_tone, 3.788 + np.linspace(-0.004, 0.004, 13)),
         (
             "ef refinement",
             ef_tone,
-            3.7885 + np.array([-0.00075, -0.00025, 0.00025, 0.00075]),
+            (3.788 + ef_fine_spacing)
+            + ef_fine_spacing * np.array([-1.5, -0.5, 0.5, 1.5]),
         ),
     ):
         frequencies = [session.tone(s, tone)[0] for s in sweeps[stage].values()]
         np.testing.assert_allclose(frequencies, expected, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("tau", "rabi_scale", "max_rabi_ghz", "duration_factor", "half_width"),
+    [
+        (480, 16, 0.5, 5, 0.002 + 2 * 16 / (4 * np.pi * 480)),
+        (480, 16, 0.01, 5, 0.004),
+        (480, 1, 0.5, 0.4001, 0.002 + 1 / 192.4),
+        (40, 0.5, 0.5, 20, 0.002 + 2 / (4 * np.pi * 40)),
+    ],
+    ids=["applied-rabi-rate", "amplitude-cap", "sampled-pulse-length", "decay-rate"],
+)
+def test_ef_fine_grid_scales_when_resuming_calibration(
+    session, tmp_path, tau, rabi_scale, max_rabi_ghz, duration_factor, half_width
+):
+    """Size the EF scan from the resumed time constant and applied drive settings."""
+    drive = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
+    assert drive.success
+    session.state.maximum_rabi_ghz = max_rabi_ghz
+    result = calibrate_f0g1_reset(
+        session.exp,
+        "Q064",
+        f0g1_calibration=replace(drive, tau_fg_ns=tau),
+        ef_reset_rabi_scale=rabi_scale,
+        ef_fine_duration_factor=duration_factor,
+        path=tmp_path / "reset.yaml",
+        plot=False,
+    )
+
+    assert result.data["success"] is True
+    sweeps = {stage: sequences for stage, sequences, _ in session.state.batches}
+    fine = [session.tone(s, "Q064-ef-reset")[0] for s in sweeps["ef fine"].values()]
+    np.testing.assert_allclose(
+        fine, 3.788 + np.linspace(-half_width, half_width, 13), rtol=0, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("refinement_offsets", [None, [-0.0002, 0.0002], []])
+def test_ef_grid_accepts_explicit_offsets(session, tmp_path, refinement_offsets):
+    """Use the supplied fine grid and allow replacing or skipping its refinement."""
+    fine_offsets = [-0.004, -0.002, -0.001, 0, 0.001, 0.002, 0.004]
+    result = calibrate_f0g1_reset(
+        session.exp,
+        "Q064",
+        ef_fine_offsets_ghz=fine_offsets,
+        ef_refinement_offsets_ghz=refinement_offsets,
+        path=tmp_path / "reset.yaml",
+        plot=False,
+    )
+
+    assert result.data["success"] is True
+    sweeps = result.data["ef_sweeps"]
+    expected = 3.788 + np.array(fine_offsets)
+    offsets = (
+        [-0.0015, -0.0005, 0.0005, 0.0015]
+        if refinement_offsets is None
+        else refinement_offsets
+    )
+    if offsets:
+        extra = 3.789 + np.array(offsets)
+        np.testing.assert_allclose(sweeps["ef_refinement"].x, extra, rtol=0, atol=1e-12)
+        expected = np.sort(np.r_[expected, extra])
+    else:
+        assert "ef_refinement" not in sweeps
+    np.testing.assert_allclose(sweeps["ef_fine"].x, expected, rtol=0, atol=1e-12)
+
+
+def test_ef_refinement_preserves_fine_fit_tolerance(session, tmp_path):
+    """Check the fitted center against the fine grid even after adding refinement points."""
+    center = 3.78857
+
+    def ground_population(frequency):
+        ground = 0.02 + 0.75 * np.exp(-0.5 * ((frequency - center) / 0.0018) ** 2)
+        # Raise one measured point so the sample maximum is at the coarse peak.
+        if np.isclose(frequency, 3.788, rtol=0, atol=1e-12):
+            ground += 0.04
+        return ground
+
+    session.state.ef_fine_ground = ground_population
+    result = calibrate_f0g1_reset(
+        session.exp, "Q064", path=tmp_path / "reset.yaml", plot=False
+    )
+
+    assert result.data["success"] is True, result.data["message"]
+    assert result.data["reset_parameters"]["ef_reset_frequency_ghz"] == pytest.approx(
+        center, abs=0.00002
+    )
 
 
 def test_full_calibration_displays_each_stage_before_the_next_measurement(
@@ -498,7 +592,7 @@ def test_gaussian_center_requires_data_on_both_flanks():
         frequencies, np.tile(ground[:, None], (1, 3)), np.full((33, 3), 0.004), "GHz"
     )
     with pytest.raises(_UnresolvedCalibration, match="flanks"):
-        _gaussian_center(sweep, 16)
+        _gaussian_center(sweep, 16, fine_spacing_ghz=0.00025)
 
 
 def test_calibration_caps_coarse_ef_amplitude(session, tmp_path):

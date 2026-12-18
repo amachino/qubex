@@ -61,8 +61,6 @@ _DEFAULT_F0G1_COARSE_DURATION_NS = 256
 _F0G1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-60, 61, 6))
 _F0G1_FINE_OFFSETS = tuple(x * 1.5 / 1000 for x in range(-4, 5))
 _EF_COARSE_OFFSETS = tuple(x / 1000 for x in range(-48, 13, 4))
-_EF_FINE_OFFSETS = tuple(x * 0.5 / 1000 for x in range(-8, 9))
-_EF_REFINEMENT_OFFSETS = (-0.00075, -0.00025, 0.00025, 0.00075)
 _SWEEP_GROUPS = {
     "f0g1_frequency": ("f0g1_coarse", "f0g1_fine"),
     "f0g1_decay": ("f0g1_decay",),
@@ -456,8 +454,8 @@ def _gaussian(
     return baseline + height * np.exp(-0.5 * ((x - center) / width) ** 2)
 
 
-def _gaussian_center(sweep: _Sweep, index: int) -> float:
-    """Fit an interior ef reset peak using the fine and additional populations."""
+def _gaussian_center(sweep: _Sweep, index: int, *, fine_spacing_ghz: float) -> float:
+    """Fit the EF peak with a center tolerance of one original fine-grid step."""
     reference = sweep.x[index]
     dx = (sweep.x - reference) * 1e3
     y = sweep.populations[:, 0]
@@ -478,10 +476,9 @@ def _gaussian_center(sweep: _Sweep, index: int) -> float:
     above_baseline = y - fitted_baseline > 2 * sweep.standard_error[:, 0]
     if not np.any(above_baseline[:index]) or not np.any(above_baseline[index + 1 :]):
         raise _UnresolvedCalibration("ef_fine: peak flanks are unresolved.")
-    main_spacing = float(np.median(np.diff(dx)))
     if (
         not dx[0] < center < dx[-1]
-        or abs(center) > main_spacing
+        or abs(center) * 1e-3 > fine_spacing_ghz
         or not minimum_width < width < span
         or not np.isfinite(covariance[2, 2])
     ):
@@ -500,7 +497,7 @@ def _calibrate_ef_tone(
     amplitudes: dict[str, float],
     coarse_offsets: NDArray[np.float64],
     fine_offsets: NDArray[np.float64],
-    refinement_offsets: NDArray[np.float64],
+    refinement_offsets: NDArray[np.float64] | None,
     coarse_duration: float,
     fine_duration: float,
 ) -> float:
@@ -522,6 +519,9 @@ def _calibrate_ef_tone(
             stage, "e", (f0g1,), ef, candidate + fine_offsets, fine_duration
         )
         peak = _peak_index(fine, 0, stage)
+        fine_spacing_ghz = float(np.median(np.diff(fine_offsets)))
+        if refinement_offsets is None:
+            refinement_offsets = fine_spacing_ghz * np.array([-1.5, -0.5, 0.5, 1.5])
         extra = fine.x[peak] + refinement_offsets
         extra = extra[(extra > fine.x[0]) & (extra < fine.x[-1])]
         extra = extra[
@@ -532,7 +532,8 @@ def _calibrate_ef_tone(
                 "ef_refinement", "e", (f0g1,), ef, extra, fine_duration
             )
             fine = run.sweeps[stage] = _join_sweeps(fine, added)
-        return _gaussian_center(fine, _peak_index(fine, 0, stage))
+            peak = _peak_index(fine, 0, stage)
+        return _gaussian_center(fine, peak, fine_spacing_ghz=fine_spacing_ghz)
 
 
 def calibrate_f0g1_reset(
@@ -557,9 +558,9 @@ def calibrate_f0g1_reset(
     ef_coarse_rabi_frequency_ghz: float = 0.004,
     ef_coarse_offsets_ghz: ArrayLike = _EF_COARSE_OFFSETS,
     ef_coarse_duration_factor: float = 5.0,
-    ef_fine_offsets_ghz: ArrayLike = _EF_FINE_OFFSETS,
+    ef_fine_offsets_ghz: ArrayLike | None = None,
     ef_fine_duration_factor: float = 5.0,
-    ef_refinement_offsets_ghz: ArrayLike = _EF_REFINEMENT_OFFSETS,
+    ef_refinement_offsets_ghz: ArrayLike | None = None,
     calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
     calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
@@ -595,12 +596,17 @@ def calibrate_f0g1_reset(
         Multiplier of `1 / (4 * pi * tau_fg_ns)` for the production ef Rabi frequency.
     ef_coarse_rabi_frequency_ghz : float
         Rabi frequency used to calculate the coarse probe amplitude.
-    ef_coarse_offsets_ghz, ef_fine_offsets_ghz, ef_refinement_offsets_ghz : array_like
-        Offsets from the configured EF carrier, coarse peak and fine peak,
-        respectively. By default, the coarse sweep spans -48 to +12 MHz in
-        4 MHz steps, the fine sweep spans ±4 MHz in 0.5 MHz steps, and
-        refinement adds points at ±0.25 and ±0.75 MHz from the fine peak.
-        An empty refinement grid skips additional points.
+    ef_coarse_offsets_ghz : array_like
+        Offsets from the configured EF carrier. Defaults to -48 to +12 MHz
+        in 4 MHz steps.
+    ef_fine_offsets_ghz : array_like or None
+        Offsets from the coarse peak. By default, take 13 equally spaced points
+        with half-width `max(0.004, 0.002 + 2 * w)` GHz. The width scale `w`
+        is the largest of the applied EF Rabi frequency, half the inverse fine
+        pulse duration, and `1 / (4 * pi * tau_fg_ns)`, all in GHz.
+    ef_refinement_offsets_ghz : array_like or None
+        Offsets from the fine peak. Defaults to ±0.5 and ±1.5 times the median
+        spacing of the fine grid. An empty grid skips refinement.
     ef_coarse_duration_factor, ef_fine_duration_factor : float
         Coarse and fine pulse lengths in units of the single-tone decay time.
     calibration : Mapping | None
@@ -638,9 +644,15 @@ def calibrate_f0g1_reset(
     coarse_factor = _positive("ef_coarse_duration_factor", ef_coarse_duration_factor)
     fine_factor = _positive("ef_fine_duration_factor", ef_fine_duration_factor)
     coarse_offsets = _grid("ef_coarse_offsets_ghz", ef_coarse_offsets_ghz)
-    fine_offsets = _grid("ef_fine_offsets_ghz", ef_fine_offsets_ghz, 5)
-    refinement_offsets = _grid(
-        "ef_refinement_offsets_ghz", ef_refinement_offsets_ghz, 0
+    fine_offsets = (
+        None
+        if ef_fine_offsets_ghz is None
+        else _grid("ef_fine_offsets_ghz", ef_fine_offsets_ghz, 5)
+    )
+    refinement_offsets = (
+        None
+        if ef_refinement_offsets_ghz is None
+        else _grid("ef_refinement_offsets_ghz", ef_refinement_offsets_ghz, 0)
     )
     ef_label = exp.ctx.resolve_ef_label(target)
     ef_carrier = _positive("ef frequency", exp.targets[ef_label].frequency)
@@ -700,8 +712,9 @@ def calibrate_f0g1_reset(
             )
         _positive("calibrated f0g1 frequency", drive.frequency_ghz)
         tau = _positive("tau_fg_ns", drive.tau_fg_ns)
+        decay_width_ghz = 1 / (4 * math.pi * tau)
         coarse_requested = coarse_rate * amplitude_per_ghz
-        reset_requested = rabi_scale / (4 * math.pi * tau) * amplitude_per_ghz
+        reset_requested = rabi_scale * decay_width_ghz * amplitude_per_ghz
         amplitudes = {
             "coarse_requested": coarse_requested,
             "coarse_applied": min(coarse_requested, budget),
@@ -709,6 +722,14 @@ def calibrate_f0g1_reset(
             "reset_applied": min(reset_requested, budget),
         }
         data["ef_amplitudes"] = amplitudes
+
+        fine_duration = run.duration(fine_factor * tau)
+        if fine_offsets is None:
+            applied_rabi_ghz = amplitudes["reset_applied"] / amplitude_per_ghz
+            width_ghz = max(applied_rabi_ghz, 0.5 / fine_duration, decay_width_ghz)
+            half_width_ghz = max(0.004, 0.002 + 2 * width_ghz)
+            fine_offsets = np.linspace(-half_width_ghz, half_width_ghz, 13)
+
         try:
             ef_frequency = _calibrate_ef_tone(
                 run,
@@ -721,7 +742,7 @@ def calibrate_f0g1_reset(
                 fine_offsets,
                 refinement_offsets,
                 run.duration(coarse_factor * tau),
-                run.duration(fine_factor * tau),
+                fine_duration,
             )
         except _UnresolvedCalibration as exc:
             failed_stage = "ef_fine" if run.stage == "ef_refinement" else run.stage
