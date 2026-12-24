@@ -59,6 +59,7 @@ from .pulses import (
 
 _DEFAULT_GE_RABI_FREQUENCY_GHZ = 1.0
 _DEFAULT_F0G1_COARSE_DURATION_NS = 256
+_DEFAULT_WAIT_DURATION_NS = 128
 _F0G1_COARSE_OFFSETS = tuple(x / 1000 for x in range(-60, 61, 6))
 _F0G1_FINE_OFFSETS = tuple(x * 1.5 / 1000 for x in range(-4, 5))
 _EF_COARSE_OFFSETS = tuple(x / 1000 for x in range(-48, 13, 4))
@@ -279,7 +280,7 @@ def calibrate_f0g1_drive(
     target_ge_equivalent_rabi_frequency: float | None = None,
     f0g1_coarse_center_frequency: float | None = None,
     ramp_duration: float = 16,
-    wait_duration: float = 256,
+    wait_duration: float = _DEFAULT_WAIT_DURATION_NS,
     f0g1_coarse_offsets: ArrayLike = _F0G1_COARSE_OFFSETS,
     f0g1_coarse_duration: float = _DEFAULT_F0G1_COARSE_DURATION_NS,
     f0g1_fine_offsets: ArrayLike = _F0G1_FINE_OFFSETS,
@@ -312,7 +313,7 @@ def calibrate_f0g1_drive(
         configured GE plus EF frequencies minus the configured readout frequency.
     ramp_duration, wait_duration : float
         Duration of each ramp and of the post-drive wait, in ns. Defaults to
-        16 ns and 256 ns, respectively.
+        16 ns and 128 ns, respectively.
     f0g1_coarse_offsets, f0g1_fine_offsets : array_like
         Offsets in GHz relative to the coarse center and the coarse peak,
         respectively. Default sweeps span ±60 MHz in 6 MHz steps (coarse)
@@ -562,13 +563,13 @@ def calibrate_f0g1_reset(
     f0g1_coarse_center_frequency: float | None = None,
     drive_duration_factor: float = 20.0,
     ramp_duration: float = 16,
-    wait_duration: float = 256,
+    wait_duration: float = _DEFAULT_WAIT_DURATION_NS,
     f0g1_coarse_offsets: ArrayLike = _F0G1_COARSE_OFFSETS,
     f0g1_coarse_duration: float = _DEFAULT_F0G1_COARSE_DURATION_NS,
     f0g1_fine_offsets: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
     f0g1_decay_duration_factors: ArrayLike | None = None,
-    ef_reset_rabi_scale: float = 1.0,
+    ef_reset_rabi_scale: float = 2.0,
     ef_coarse_rabi_frequency: float = 0.004,
     ef_coarse_offsets: ArrayLike = _EF_COARSE_OFFSETS,
     ef_coarse_duration_factor: float = 5.0,
@@ -613,7 +614,7 @@ def calibrate_f0g1_reset(
         correction.
     ramp_duration, wait_duration : float
         Duration of each ramp and of the post-drive wait, in ns. Defaults to
-        16 ns and 256 ns, respectively.
+        16 ns and 128 ns, respectively.
     f0g1_coarse_offsets, f0g1_fine_offsets : array_like
         Offsets in GHz relative to the coarse center and the coarse peak,
         respectively. Default sweeps span ±60 MHz in 6 MHz steps (coarse)
@@ -631,7 +632,7 @@ def calibrate_f0g1_reset(
         durations on the sampling grid.
     ef_reset_rabi_scale : float
         Multiplier of `1 / (4 * pi * tau_fg_ns)` for the production EF Rabi
-        frequency in GHz. Defaults to 1.0.
+        frequency in GHz. Defaults to 2.0.
     ef_coarse_rabi_frequency : float
         Rabi frequency in GHz for converting to the coarse EF probe amplitude.
         Defaults to 0.004 GHz.

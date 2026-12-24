@@ -281,12 +281,15 @@ def test_full_calibration_saves_a_reusable_reset(
     assert saved["f0g1_amplitude"] == pytest.approx(amplitude)
     assert saved["f0g1_frequency_ghz"] == pytest.approx(1.6633, abs=0.00015)
     assert saved["ef_reset_frequency_ghz"] == pytest.approx(3.7886, abs=0.00006)
-    assert saved["ef_reset_amplitude"] == pytest.approx(1 / (4 * np.pi * 480 * 0.5))
+    assert saved["ef_reset_amplitude"] == pytest.approx(2 / (4 * np.pi * 480 * 0.5))
     assert saved["drive_duration_ns"] == pytest.approx(9620, abs=0.4)
+    assert saved["wait_duration_ns"] == pytest.approx(128)
     drive = result.data["f0g1_calibration"]
     assert drive.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(350.4)
     assert saved["calibrated_at"].endswith("+00:00")
-    assert prepare_f0g1_reset(session.exp, "Q064").is_valid()
+    reset = prepare_f0g1_reset(session.exp, "Q064")
+    assert reset.is_valid()
+    assert reset.duration == pytest.approx(saved["drive_duration_ns"] + 128)
     sweeps = {label: sequences for label, sequences, _ in batches}
     f0g1_tone, ef_tone = "Q064-f0g1", "Q064-ef-reset"
     coarse = sweeps["f0g1 coarse"]
@@ -315,17 +318,26 @@ def test_full_calibration_saves_a_reusable_reset(
 
 
 @pytest.mark.parametrize(
-    ("tau", "rabi_scale", "max_rabi_ghz", "duration_factor", "half_width"),
+    ("tau", "scale_options", "max_rabi_ghz", "duration_factor", "half_width"),
     [
-        (480, 16, 0.5, 5, 0.002 + 2 * 16 / (4 * np.pi * 480)),
-        (480, 16, 0.01, 5, 0.004),
-        (480, 1, 0.5, 0.4001, 0.002 + 1 / 192.4),
-        (40, 0.5, 0.5, 20, 0.002 + 2 / (4 * np.pi * 40)),
+        (100, {}, 0.5, 5, 0.002 + 4 / (4 * np.pi * 100)),
+        (100, {}, 0.025, 5, 0.0045),
+        (480, {"ef_reset_rabi_scale": 16}, 0.5, 5, 0.002 + 32 / (4 * np.pi * 480)),
+        (480, {"ef_reset_rabi_scale": 16}, 0.01, 5, 0.004),
+        (480, {"ef_reset_rabi_scale": 1}, 0.5, 0.4001, 0.002 + 1 / 192.4),
+        (40, {"ef_reset_rabi_scale": 0.5}, 0.5, 20, 0.002 + 2 / (4 * np.pi * 40)),
     ],
-    ids=["applied-rabi-rate", "amplitude-cap", "sampled-pulse-length", "decay-rate"],
+    ids=[
+        "default-scale",
+        "default-scale-capped",
+        "applied-rabi-rate",
+        "amplitude-cap",
+        "sampled-pulse-length",
+        "decay-rate",
+    ],
 )
 def test_ef_fine_grid_scales_when_resuming_calibration(
-    session, tmp_path, tau, rabi_scale, max_rabi_ghz, duration_factor, half_width
+    session, tmp_path, tau, scale_options, max_rabi_ghz, duration_factor, half_width
 ):
     """Size the EF scan from the resumed time constant and applied drive settings."""
     drive = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
@@ -337,10 +349,10 @@ def test_ef_fine_grid_scales_when_resuming_calibration(
         "Q064",
         f0g1_drive_calibration=replace(drive, tau_fg_ns=tau),
         gef_calibration=gef_calibration,
-        ef_reset_rabi_scale=rabi_scale,
         ef_fine_duration_factor=duration_factor,
         path=tmp_path / "reset.yaml",
         plot=False,
+        **scale_options,
     )
 
     assert result.data["success"] is True
@@ -436,7 +448,9 @@ def test_ef_fallback_is_saved_and_can_be_retried(session, shown_stages, tmp_path
     """Use the measured EF maximum and retain the single-tone calibration for retry."""
     path = tmp_path / "reset.yaml"
     session.state.no_ef_peak = True
-    fallback = calibrate_f0g1_reset(session.exp, "Q064", path=path, plot=True)
+    fallback = calibrate_f0g1_reset(
+        session.exp, "Q064", path=path, wait_duration=256, plot=True
+    )
     assert fallback.data["success"] is True
     fine = fallback.data["ef_sweeps"]["ef_fine"]
     assert fine.selection.source == "measured_peak"
@@ -481,6 +495,7 @@ def test_ef_fallback_is_saved_and_can_be_retried(session, shown_stages, tmp_path
         gef_calibration_n_shots=1,
     )
     assert result.data["success"] is True
+    assert result.data["reset_parameters"]["wait_duration_ns"] == pytest.approx(256)
     assert shown_stages == [("ef_coarse", 1, False), ("ef_fine", 3, True)]
     assert all(label.startswith("ef ") for label, _, _ in session.state.batches)
     assert all(
@@ -791,6 +806,7 @@ def test_default_fine_duration_can_reach_two_ramps(session):
     )
 
     assert result.success
+    assert result.wait_duration_ns == pytest.approx(128)
     assert result.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(32)
     np.testing.assert_allclose(result.sweeps["f0g1_decay"].x, [0, 32, 64, 96, 128])
 
