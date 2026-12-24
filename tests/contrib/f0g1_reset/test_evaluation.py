@@ -145,7 +145,7 @@ def test_evaluation_rejects_temporary_carrier_overrides(session, saved_reset, la
     assert not session.acquisitions
 
 
-def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(
+def test_evaluation_uses_one_calibration_and_distinct_shot_defaults(
     session, saved_reset
 ):
     """Acquire the zero point and doubled durations before the higher-precision endpoint."""
@@ -166,6 +166,9 @@ def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(
     assert sweep_options["n_shots"] == 4096
     assert final_options["calibration"] is session.calibration
     assert final_options["n_shots"] == 16384
+    assert result.data["measurement_options"]["n_shots"] == 16384
+    assert result.data["measurement_options"]["sweep_n_shots"] == 4096
+    assert result.data["measurement_options"]["gef_calibration_n_shots"] == 8192
     assert sweep_options["n_bootstrap"] == final_options["n_bootstrap"] == 0
     assert result.data.get("off_reference") is None
 
@@ -227,12 +230,11 @@ def test_evaluation_can_measure_a_matched_off_reference(session, saved_reset):
         session.exp,
         "Q064",
         path=saved_reset,
-        max_drive_duration_ns=64,
-        n_shots=32,
-        final_n_shots=96,
-        measure_reference=True,
+        drive_duration=64,
+        n_shots=96,
+        measure_off_reference=True,
         final_n_bootstrap=10,
-        calibration=session.calibration,
+        gef_calibration=session.calibration,
         plot=False,
     )
 
@@ -240,6 +242,8 @@ def test_evaluation_can_measure_a_matched_off_reference(session, saved_reset):
     [(final, final_options)] = session.acquisitions
     assert final_options["calibration"]["Q064"] is session.calibration["Q064"]
     assert final_options["n_shots"] == 96
+    assert result.data["measurement_options"]["n_shots"] == 96
+    assert result.data["measurement_options"]["sweep_n_shots"] is None
     assert final_options["n_bootstrap"] == 10
     for state in "gef":
         off = final[f"{state}/off"]
@@ -286,8 +290,8 @@ def test_evaluation_runs_the_gef_fit_with_reset_carriers(
         session.exp,
         "Q064",
         path=saved_reset,
-        n_shots=20,
-        calibration_n_shots=20,
+        n_shots=80,
+        gef_calibration_n_shots=20,
         enable_tqdm=False,
     )
 
@@ -305,12 +309,12 @@ def test_evaluation_runs_the_gef_fit_with_reset_carriers(
 @pytest.mark.parametrize("maximum", [0, 16, 64.1])
 def test_invalid_duration_is_rejected_before_deployment(session, saved_reset, maximum):
     """Invalid maximum durations cause no deployment or measurement."""
-    with pytest.raises(ValueError, match="max_drive_duration_ns"):
+    with pytest.raises(ValueError, match="drive_duration"):
         evaluate_f0g1_reset(
             session.exp,
             "Q064",
             path=saved_reset,
-            max_drive_duration_ns=maximum,
+            drive_duration=maximum,
             plot=False,
         )
 
@@ -326,7 +330,7 @@ def test_missing_calibration_iq_is_rejected_before_deployment(session, saved_res
             session.exp,
             "Q064",
             path=saved_reset,
-            calibration={"Q064": calibration},
+            gef_calibration={"Q064": calibration},
             final_n_bootstrap=10,
             plot=False,
         )

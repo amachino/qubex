@@ -250,7 +250,7 @@ def test_unused_channel_keeps_zero_fnco_when_cr_is_on_reset_channel(
     _set_frequencies(experiment, "control_frequency", Q01=6.75)
 
     report = configure_g0e1_reset(
-        experiment, "Q00", frequencies_ghz={"Q00": 6.75}, confirm=False
+        experiment, "Q00", placement_center_frequencies={"Q00": 6.75}, confirm=False
     )
 
     assert report is not None
@@ -275,7 +275,7 @@ def test_cr_selection_prefers_a_standard_direction_when_only_one_fits(
         configure_g0e1_reset,
         experiment,
         "Q04",
-        frequencies_ghz={"Q04": 5.25},
+        placement_center_frequencies={"Q04": 5.25},
         confirm=False,
     )
     preferred = configure()
@@ -335,14 +335,17 @@ def test_g0e1_configuration_rejects_active_frequency_override(
     push = _hardware(experiment, monkeypatch)
     reset_label = "Q00-g0e1"
     configure_g0e1_reset(
-        experiment, "Q00", frequencies_ghz={"Q00": 8.96}, confirm=False
+        experiment, "Q00", placement_center_frequencies={"Q00": 8.96}, confirm=False
     )
     system = experiment.experiment_system
     if restore:
         change_configuration = partial(restore_g0e1_configuration, experiment)
     else:
         change_configuration = partial(
-            configure_g0e1_reset, experiment, "Q00", frequencies_ghz={"Q00": 8.97}
+            configure_g0e1_reset,
+            experiment,
+            "Q00",
+            placement_center_frequencies={"Q00": 8.97},
         )
 
     with experiment.modified_frequencies({reset_label: 8.98}):
@@ -530,7 +533,7 @@ def test_configuration_ignores_saved_frequency_and_accepts_override(
     configure_g0e1_reset(experiment, "Q00", confirm=False)
     assert experiment.targets["Q00-g0e1"].frequency == pytest.approx((7.8 + 10.12) / 2)
     configure_g0e1_reset(
-        experiment, "Q00", frequencies_ghz={"Q00": 8.94}, confirm=False
+        experiment, "Q00", placement_center_frequencies={"Q00": 8.94}, confirm=False
     )
     assert experiment.targets["Q00-g0e1"].frequency == pytest.approx(8.94)
 
@@ -548,13 +551,13 @@ def test_default_configuration_reserves_the_asymmetric_calibration_sweep(
         configure_g0e1_reset(
             experiment,
             "Q00",
-            frequencies_ghz=center,
-            sweep_half_width_ghz=0.06,
+            placement_center_frequencies=center,
+            sweep_half_width=0.06,
             confirm=False,
         )
 
     report = configure_g0e1_reset(
-        experiment, "Q00", frequencies_ghz=center, confirm=False
+        experiment, "Q00", placement_center_frequencies=center, confirm=False
     )
 
     assert report is not None
@@ -570,7 +573,7 @@ def test_reserved_quel1_sweep_accepts_points_near_the_if_limit(experiment, monke
     _set_frequencies(experiment, "control_frequency", Q00=6.553125)
     _set_frequencies(experiment, "control_frequency_ef", Q00=6.403125)
     configure_g0e1_reset(
-        experiment, "Q00", frequencies_ghz={"Q00": 7.983125}, confirm=False
+        experiment, "Q00", placement_center_frequencies={"Q00": 7.983125}, confirm=False
     )
     reset = experiment.targets["Q00-g0e1"]
     tone = _ResetTone(reset.label, reset.frequency, 1)
@@ -597,7 +600,7 @@ def test_unsupported_sweep_leaves_the_previous_session_in_place(
     push = _hardware(experiment, monkeypatch)
     before = experiment.experiment_system
     with pytest.raises(ValueError, match=r"Q00.*bandwidth"):
-        configure_g0e1_reset(experiment, "Q00", sweep_half_width_ghz=0.3, confirm=False)
+        configure_g0e1_reset(experiment, "Q00", sweep_half_width=0.3, confirm=False)
     assert experiment.experiment_system is before
     push.assert_not_called()
 
@@ -648,7 +651,7 @@ def test_two_channel_configuration_rejects_ge_ef_gap_outside_safe_band(
 
     with pytest.raises(ValueError, match=r"Q04.*GE.*EF.*share"):
         configure_g0e1_reset(
-            experiment, "Q04", frequencies_ghz={"Q04": 5.25}, confirm=False
+            experiment, "Q04", placement_center_frequencies={"Q04": 5.25}, confirm=False
         )
     assert experiment.experiment_system is before
     push.assert_not_called()
@@ -662,7 +665,7 @@ def test_three_channel_configuration_splits_ge_ef_and_retains_cr(
     _set_frequencies(experiment, "control_frequency_ef", Q00=7.35)
     _set_frequencies(experiment, "control_frequency", Q01=7.65)
     report = configure_g0e1_reset(
-        experiment, "Q00", frequencies_ghz={"Q00": 8.8}, confirm=False
+        experiment, "Q00", placement_center_frequencies={"Q00": 8.8}, confirm=False
     )
 
     assert report is not None
@@ -683,7 +686,7 @@ def test_prepare_quel1_uses_dedicated_layout_and_aligns_reset(
     """Automatic reset uses the saved RF frequency and preserves word alignment."""
     push = _hardware(experiment, monkeypatch)
     configure_g0e1_reset(
-        experiment, qubit, frequencies_ghz={qubit: center}, confirm=False
+        experiment, qubit, placement_center_frequencies={qubit: center}, confirm=False
     )
     monkeypatch.setattr(
         experiment,
@@ -762,7 +765,7 @@ def test_evaluation_uses_configured_quel1_channels(
     if split_ef:
         _set_frequencies(experiment, "control_frequency_ef", Q00=7.35)
     configure_g0e1_reset(
-        experiment, qubit, frequencies_ghz={qubit: center}, confirm=False
+        experiment, qubit, placement_center_frequencies={qubit: center}, confirm=False
     )
     monkeypatch.setattr(
         experiment.pulse,
@@ -809,9 +812,9 @@ def test_evaluation_uses_configured_quel1_channels(
             experiment,
             qubit,
             path=save_reset_settings(qubit, g0e1_frequency_ghz=frequency),
-            max_drive_duration_ns=12,
-            n_shots=16,
-            calibration_n_shots=16,
+            drive_duration=12,
+            n_shots=64,
+            gef_calibration_n_shots=16,
             enable_tqdm=False,
             plot=False,
         )
@@ -832,7 +835,7 @@ def test_evaluation_uses_configured_quel1_channels(
     ("qubit", "center", "reference", "channel", "frequency_options"),
     [
         ("Q00", 8.98, 8.96, 2, {}),
-        ("Q04", 5.455, 5.465, 1, {"reference_frequency_ghz": 5.465}),
+        ("Q04", 5.455, 5.465, 1, {"g0e1_coarse_center_frequency": 5.465}),
     ],
 )
 def test_calibration_uses_configured_quel1_carrier(
@@ -848,7 +851,7 @@ def test_calibration_uses_configured_quel1_carrier(
     """Compile the fixed-carrier sweep on the dedicated channel with correct RF offsets."""
     push = _hardware(experiment, monkeypatch)
     configure_g0e1_reset(
-        experiment, qubit, frequencies_ghz={qubit: center}, confirm=False
+        experiment, qubit, placement_center_frequencies={qubit: center}, confirm=False
     )
     monkeypatch.setattr(
         experiment.pulse, "x180", lambda _: Rect(duration=10, amplitude=0.3)
@@ -932,7 +935,7 @@ def test_calibration_rejects_out_of_band_quel1_sweep_before_acquisition(
     """Reject any coarse point outside the configured band before taking shots."""
     _hardware(experiment, monkeypatch)
     configure_g0e1_reset(
-        experiment, "Q00", frequencies_ghz={"Q00": 8.96}, confirm=False
+        experiment, "Q00", placement_center_frequencies={"Q00": 8.96}, confirm=False
     )
     reset = experiment.targets["Q00-g0e1"]
     outside_safe_band = reset.fine_frequency - 0.225
@@ -950,7 +953,7 @@ def test_calibration_rejects_out_of_band_quel1_sweep_before_acquisition(
             "Q00",
             path=path,
             g0e1_amplitude=1.0,
-            g0e1_coarse_offsets_ghz=[outside_safe_band - reset.frequency, 0, 0.01],
+            g0e1_coarse_offsets=[outside_safe_band - reset.frequency, 0, 0.01],
             plot=False,
         )
 
@@ -1012,7 +1015,7 @@ def test_prepare_quel1_detects_stale_driver_carrier(
     """A baseband offset requires the driver and model to use the same carrier."""
     _hardware(experiment, monkeypatch)
     configure_g0e1_reset(
-        experiment, "Q00", frequencies_ghz={"Q00": 8.96}, confirm=False
+        experiment, "Q00", placement_center_frequencies={"Q00": 8.96}, confirm=False
     )
     experiment.backend_controller.modify_target_frequency("Q00-g0e1", 8.98)
     monkeypatch.setattr(

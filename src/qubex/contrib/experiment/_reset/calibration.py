@@ -35,6 +35,7 @@ from .waveforms import _drive_pulse, _grid_duration, _ResetTone
 logger = logging.getLogger(__name__)
 
 _DEFAULT_N_SHOTS = 2048
+_MAX_FINE_DURATION_NS = 2048.0
 _DEFAULT_DECAY_FACTORS = (0, 0.25, 0.5, 1, 2, 4)
 _MIN_DRIVEN_POINTS = 4
 _MIN_FINE_FIT_POINTS = 5
@@ -42,6 +43,16 @@ _MIN_FINE_FIT_POINTS = 5
 
 class _UnresolvedCalibration(ValueError):
     """Indicate that acquired data could not resolve a calibration stage."""
+
+
+@dataclass(frozen=True)
+class _Selection:
+    """Record the adopted estimate and the measured point supporting a fallback."""
+
+    value: float
+    source: str
+    reason: str | None = None
+    point: tuple[int, int] | None = None
 
 
 @dataclass
@@ -55,6 +66,19 @@ class _Sweep:
     fit: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
     drive_duration_ns: float | None = None
     drive_amplitudes: tuple[tuple[str, float], ...] = ()
+    selection: _Selection | None = None
+
+    def select(
+        self,
+        value: float,
+        source: str,
+        *,
+        reason: str | None = None,
+        point: tuple[int, int] | None = None,
+    ) -> float:
+        """Store the adopted value and its provenance."""
+        self.selection = _Selection(value, source, reason, point)
+        return value
 
 
 def _positive(name: str, value: float) -> float:
@@ -73,22 +97,24 @@ def _resolve_drive_amplitude(
     *,
     amplitude_name: str,
     amplitude: float | None,
-    ge_rabi_frequency_ghz: float | None,
+    target_ge_equivalent_rabi_frequency: float | None,
     default_ge_rabi_frequency_ghz: float,
     automatic_limit: float,
 ) -> float:
     """Use a manual amplitude or convert and cap a GE-equivalent drive rate."""
     if amplitude is not None:
-        if ge_rabi_frequency_ghz is not None:
+        if target_ge_equivalent_rabi_frequency is not None:
             raise ValueError(
-                f"Specify either {amplitude_name} or ge_rabi_frequency_ghz."
+                f"Specify either {amplitude_name} or target_ge_equivalent_rabi_frequency."
             )
         return _positive(amplitude_name, amplitude)
 
     rate = (
         default_ge_rabi_frequency_ghz
-        if ge_rabi_frequency_ghz is None
-        else _positive("ge_rabi_frequency_ghz", ge_rabi_frequency_ghz)
+        if target_ge_equivalent_rabi_frequency is None
+        else _positive(
+            "target_ge_equivalent_rabi_frequency", target_ge_equivalent_rabi_frequency
+        )
     )
     ge_label = exp.ctx.resolve_ge_label(target)
     try:
@@ -162,13 +188,13 @@ class _CalibrationAcquisition:
         self.target = target
         self.period = sampling_period
         self.ramp = _grid_duration(
-            "ramp_duration_ns",
-            _positive("ramp_duration_ns", ramp_duration_ns),
+            "ramp_duration",
+            _positive("ramp_duration", ramp_duration_ns),
             self.period,
         )
         if isinstance(wait_duration_ns, bool) or not isinstance(wait_duration_ns, Real):
-            raise TypeError("wait_duration_ns must be a real number.")
-        self.wait = _grid_duration("wait_duration_ns", wait_duration_ns, self.period)
+            raise TypeError("wait_duration must be a real number.")
+        self.wait = _grid_duration("wait_duration", wait_duration_ns, self.period)
         if self.ramp == 0 or wait_duration_ns < 0:
             raise ValueError("A reset requires a positive ramp and nonnegative wait.")
         # The flat section contributes its full length, so only sample the two ramps.
@@ -188,7 +214,7 @@ class _CalibrationAcquisition:
         if calibration is None:
             self.calibration_n_shots = _resolve_shot_count(
                 calibration_n_shots,
-                name="calibration_n_shots",
+                name="gef_calibration_n_shots",
                 default=_DEFAULT_CALIBRATION_N_SHOTS,
             )
         self.shot_interval = _resolve_shot_interval(exp, shot_interval)
@@ -204,12 +230,46 @@ class _CalibrationAcquisition:
         """Convert a full-amplitude drive time to a sampled pulse with ramps."""
         return self.duration(effective_duration + self._ramp_duration_loss)
 
+    def decay_time(self, sweep: _Sweep, column: int, stage: str) -> float:
+        """Fit the time constant or estimate it from the measured endpoint."""
+        population = sweep.populations[:, column]
+        if not np.all(np.isfinite(population)):
+            raise ValueError(f"{stage}: populations must be finite.")
+        try:
+            tau = _decay_time(sweep, column, stage)
+        except _UnresolvedCalibration as exc:
+            reason = str(exc)
+            positive = sweep.x[sweep.x > 0] - self._ramp_duration_loss
+            lower, upper = float(positive[0]), float(positive[-1])
+            reference_time = lower if sweep.x[0] > 0 else 0.0
+            reference, endpoint = population[0], population[-1]
+            if endpoint <= reference:
+                estimate = math.inf
+                reason += " The endpoint population did not exceed the reference."
+            elif endpoint >= 1:
+                estimate = 0.0
+            else:
+                transfer = (endpoint - reference) / (1 - reference)
+                estimate = -(upper - reference_time) / math.log1p(-transfer)
+            tau = float(np.clip(estimate, lower, upper))
+            source = "endpoint"
+            if tau != estimate:
+                source = "endpoint_limited"
+                bound = "lower" if estimate < lower else "upper"
+                reason += f" Using the {bound} duration bound ({tau:g} ns)."
+            return sweep.select(
+                tau, source, reason=reason, point=(len(population) - 1, column)
+            )
+        return sweep.select(tau, "fit")
+
     def estimate_fine_duration(
         self,
         coarse_duration: float,
         coarse_population: float,
         target_population: float,
-        bounds: tuple[float, float],
+        *,
+        limit: float,
+        tone_name: str,
     ) -> float:
         """Estimate the fine pulse length from the coarse transfer and ramp loss."""
         # Keep the coarse transfer away from the logarithm's endpoints.
@@ -220,28 +280,24 @@ class _CalibrationAcquisition:
             effective_coarse * math.log1p(-target_population) / math.log1p(-observed)
         )
         duration = self.duration_for_effective_time(effective_fine)
-        return float(np.clip(duration, *bounds))
-
-    def fine_duration_bounds(
-        self, name: str, bounds: tuple[float, float] | None
-    ) -> tuple[float, float]:
-        """Find valid fine pulse durations on the sampling grid within the bounds."""
-        if bounds is None:
-            minimum, maximum = 2 * self.ramp, 2048.0
-        else:
-            values = _grid(name, bounds, 2)
-            if values.size != 2 or values[0] <= 0:
-                raise ValueError(
-                    "Fine duration bounds must contain two positive values."
-                )
-            minimum, maximum = map(float, values)
-        lower = self.duration(minimum)
-        upper = _round_duration(maximum, self.period, round_up=False)
-        if lower > upper:
-            raise ValueError(
-                "Fine duration bounds must include a sample grid point allowing both ramps."
+        if duration > limit:
+            logger.warning(
+                "%s: estimated %s fine duration %.6g ns exceeds the limit, using %g ns.",
+                self.target,
+                tone_name,
+                duration,
+                limit,
             )
-        return lower, upper
+        return min(duration, limit)
+
+    def fine_duration_limit(self) -> float:
+        """Return the fine pulse limit rounded down to the sampling grid."""
+        limit = _round_duration(_MAX_FINE_DURATION_NS, self.period, round_up=False)
+        if self.duration(0) > limit:
+            raise ValueError(
+                "Fine duration limit must include a sample grid point allowing both ramps."
+            )
+        return limit
 
     def decay_durations(
         self, duration: float, factors: NDArray[np.float64] | None, stage: str
@@ -364,8 +420,30 @@ def _peak_region(
     return start, stop
 
 
+def _measured_peak_frequency(sweep: _Sweep, column: int, reason: str) -> float:
+    """Adopt and mark the frequency with the largest measured population."""
+    population = sweep.populations[:, column]
+    if not np.all(np.isfinite(population)):
+        raise ValueError("Peak populations must be finite.")
+    peak = int(np.argmax(population))
+    return sweep.select(
+        float(sweep.x[peak]), "measured_peak", reason=reason, point=(peak, column)
+    )
+
+
 def _fine_peak_frequency(sweep: _Sweep, column: int, stage: str) -> float:
-    """Select an in-window fitted frequency or a measured point near the peak."""
+    """Adopt an in-window fitted frequency or the measured maximum."""
+    if not np.all(np.isfinite(sweep.populations[:, column])):
+        raise ValueError(f"{stage}: populations must be finite.")
+    try:
+        frequency = _fit_fine_peak(sweep, column, stage)
+    except (_UnresolvedCalibration, np.linalg.LinAlgError) as exc:
+        return _measured_peak_frequency(sweep, column, str(exc))
+    return sweep.select(frequency, "fit")
+
+
+def _fit_fine_peak(sweep: _Sweep, column: int, stage: str) -> float:
+    """Estimate the frequency of a resolved, downward-opening quadratic peak."""
     frequencies = sweep.x
     population = sweep.populations[:, column]
     peak = _peak_index(sweep, column, stage, allow_boundary=True)
@@ -391,11 +469,7 @@ def _fine_peak_frequency(sweep: _Sweep, column: int, stage: str) -> float:
             sweep.fit = (reference + fit_x * 1e-3, fit_y)
             return float(reference + center * 1e-3)
 
-    start, stop = _peak_region(population, peak, peak_population - 0.02)
-    candidates = frequencies[start:stop]
-    midpoint = (candidates[0] + candidates[-1]) / 2
-    nearest = np.argmin(np.abs(candidates - midpoint))
-    return float(candidates[nearest])
+    raise _UnresolvedCalibration(f"{stage}: quadratic maximum is unresolved.")
 
 
 def _decay_time(sweep: _Sweep, column: int, stage: str) -> float:
@@ -416,7 +490,7 @@ def _decay_time(sweep: _Sweep, column: int, stage: str) -> float:
             p0=(population[-1] - population[0], elapsed[-1] / 3, 1 - population[-1]),
             bounds=((0, np.finfo(float).eps, 0), (1, np.inf, 1)),
         )
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
         raise _UnresolvedCalibration(
             f"{stage}: exponential fit did not converge."
         ) from exc
@@ -471,6 +545,25 @@ def _sweep_figure(sweeps: Mapping[str, _Sweep]) -> go.Figure:
         if sweep.fit is not None:
             figure.add_trace(
                 go.Scatter(x=sweep.fit[0], y=sweep.fit[1], mode="lines", name="Fit"),
+                row=row,
+                col=1,
+            )
+        selection = sweep.selection
+        if selection is not None and selection.point is not None:
+            point, column = selection.point
+            unit = "GHz" if selection.source == "measured_peak" else "ns"
+            figure.add_trace(
+                go.Scatter(
+                    x=[sweep.x[point]],
+                    y=[sweep.populations[point, column]],
+                    mode="markers",
+                    name="Selected point",
+                    marker={"symbol": "diamond-open", "size": 13, "color": "black"},
+                    text=[
+                        f"{selection.source}: {selection.value:g} {unit}<br>{selection.reason}"
+                    ],
+                    hovertemplate="%{text}<extra></extra>",
+                ),
                 row=row,
                 col=1,
             )

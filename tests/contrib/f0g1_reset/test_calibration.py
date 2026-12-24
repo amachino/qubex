@@ -18,12 +18,7 @@ from qubex import contrib
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentConfiguration, InstrumentSpec
 from qubex.contrib.experiment._reset import calibration as acquisition
-from qubex.contrib.experiment._reset.calibration import (
-    _Sweep,
-    _UnresolvedCalibration,
-)
 from qubex.contrib.experiment._reset.f0g1 import calibration as module
-from qubex.contrib.experiment._reset.f0g1.calibration import _gaussian_center
 from qubex.contrib.experiment.f0g1_reset import (
     calibrate_f0g1_drive,
     calibrate_f0g1_reset,
@@ -61,6 +56,7 @@ def session(monkeypatch):
         batches=[],
         no_ef_peak=False,
         f0g1_tau=480,
+        f0g1_decay_ground=None,
         f0g1_fine_ground=None,
         maximum_rabi_ghz=0.5,
         ef_coarse_center=3.7890,
@@ -155,6 +151,11 @@ def session(monkeypatch):
                 pg = 0.02 + 0.90 * (1 - np.exp(-t / state.f0g1_tau)) * peak
                 if t == 0 and progress_label == "f0g1 decay":
                     pg = 0.12
+                if (
+                    progress_label == "f0g1 decay"
+                    and state.f0g1_decay_ground is not None
+                ):
+                    pg = state.f0g1_decay_ground[int(name)]
                 if progress_label == "f0g1 fine" and state.f0g1_fine_ground is not None:
                     pg = state.f0g1_fine_ground[int(name)]
                 pe = 0.02
@@ -225,7 +226,14 @@ def test_calibration_rejects_temporary_carrier_overrides(
     ("options", "reference", "amplitude"),
     [
         ({}, 1.65, 0.95),
-        ({"reference_frequency_ghz": 1.656, "ge_rabi_frequency_ghz": 0.4}, 1.656, 0.8),
+        (
+            {
+                "f0g1_coarse_center_frequency": 1.656,
+                "target_ge_equivalent_rabi_frequency": 0.4,
+            },
+            1.656,
+            0.8,
+        ),
     ],
     ids=["configured", "explicit-reference-and-rate"],
 )
@@ -239,7 +247,9 @@ def test_full_calibration_saves_a_reusable_reset(
     result = calibrate_f0g1_reset(session.exp, "Q064", plot=False, **options)
 
     assert result.data["success"] is True
-    convert.assert_any_call("Q064", options.get("ge_rabi_frequency_ghz", 1.0))
+    convert.assert_any_call(
+        "Q064", options.get("target_ge_equivalent_rabi_frequency", 1.0)
+    )
     assert session.exp.policy == "required"
     batches = session.state.batches
     assert batches[0][2]["calibration"] is None
@@ -321,10 +331,12 @@ def test_ef_fine_grid_scales_when_resuming_calibration(
     drive = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
     assert drive.success
     session.state.maximum_rabi_ghz = max_rabi_ghz
+    gef_calibration = dict(drive.calibration or {})
     result = calibrate_f0g1_reset(
         session.exp,
         "Q064",
-        f0g1_calibration=replace(drive, tau_fg_ns=tau),
+        f0g1_drive_calibration=replace(drive, tau_fg_ns=tau),
+        gef_calibration=gef_calibration,
         ef_reset_rabi_scale=rabi_scale,
         ef_fine_duration_factor=duration_factor,
         path=tmp_path / "reset.yaml",
@@ -333,21 +345,22 @@ def test_ef_fine_grid_scales_when_resuming_calibration(
 
     assert result.data["success"] is True
     sweeps = {stage: sequences for stage, sequences, _ in session.state.batches}
+    assert session.state.batches[3][2]["calibration"] is gef_calibration
     fine = [session.tone(s, "Q064-ef-reset")[0] for s in sweeps["ef fine"].values()]
     np.testing.assert_allclose(
         fine, 3.788 + np.linspace(-half_width, half_width, 13), rtol=0, atol=1e-12
     )
 
 
-@pytest.mark.parametrize("refinement_offsets", [None, [-0.0002, 0.0002], []])
-def test_ef_grid_accepts_explicit_offsets(session, tmp_path, refinement_offsets):
-    """Use the supplied fine grid and allow replacing or skipping its refinement."""
+@pytest.mark.parametrize("refine", [True, False])
+def test_ef_grid_accepts_explicit_offsets(session, tmp_path, refine):
+    """Use the supplied fine grid with optional refinement."""
     fine_offsets = [-0.004, -0.002, -0.001, 0, 0.001, 0.002, 0.004]
     result = calibrate_f0g1_reset(
         session.exp,
         "Q064",
-        ef_fine_offsets_ghz=fine_offsets,
-        ef_refinement_offsets_ghz=refinement_offsets,
+        ef_fine_offsets=fine_offsets,
+        refine_ef_frequency=refine,
         path=tmp_path / "reset.yaml",
         plot=False,
     )
@@ -355,18 +368,27 @@ def test_ef_grid_accepts_explicit_offsets(session, tmp_path, refinement_offsets)
     assert result.data["success"] is True
     sweeps = result.data["ef_sweeps"]
     expected = 3.788 + np.array(fine_offsets)
-    offsets = (
-        [-0.0015, -0.0005, 0.0005, 0.0015]
-        if refinement_offsets is None
-        else refinement_offsets
-    )
-    if offsets:
-        extra = 3.789 + np.array(offsets)
+    if refine:
+        extra = 3.789 + np.array([-0.0015, -0.0005, 0.0005, 0.0015])
         np.testing.assert_allclose(sweeps["ef_refinement"].x, extra, rtol=0, atol=1e-12)
         expected = np.sort(np.r_[expected, extra])
     else:
         assert "ef_refinement" not in sweeps
     np.testing.assert_allclose(sweeps["ef_fine"].x, expected, rtol=0, atol=1e-12)
+
+
+def test_invalid_refinement_flag_stops_before_acquisition(session, tmp_path):
+    """Reject ambiguous refinement flags before preparing the reset tones."""
+    with pytest.raises(TypeError, match="refine_ef_frequency must be boolean"):
+        calibrate_f0g1_reset(
+            session.exp,
+            "Q064",
+            path=tmp_path / "reset.yaml",
+            refine_ef_frequency="false",  # type: ignore[reportArgumentType]
+            plot=False,
+        )
+    assert not session.instruments
+    assert not session.state.batches
 
 
 def test_ef_refinement_preserves_fine_fit_tolerance(session, tmp_path):
@@ -410,18 +432,21 @@ def test_full_calibration_displays_each_stage_before_the_next_measurement(
     assert len(result.get_figure("ef_frequency").layout.annotations) == 2
 
 
-def test_ef_failure_returns_figures_and_can_be_retried(session, shown_stages, tmp_path):
-    """An unresolved ef peak leaves the YAML intact and the single tone reusable."""
+def test_ef_fallback_is_saved_and_can_be_retried(session, shown_stages, tmp_path):
+    """Use the measured EF maximum and retain the single-tone calibration for retry."""
     path = tmp_path / "reset.yaml"
     session.state.no_ef_peak = True
-    failed = calibrate_f0g1_reset(session.exp, "Q064", path=path, plot=True)
-    assert failed.data["success"] is False
-    assert failed.data["failed_stage"] == "ef_fine"
-    assert failed.get_figure("ef_frequency").data
+    fallback = calibrate_f0g1_reset(session.exp, "Q064", path=path, plot=True)
+    assert fallback.data["success"] is True
+    fine = fallback.data["ef_sweeps"]["ef_fine"]
+    assert fine.selection.source == "measured_peak"
+    assert fallback.data["reset_parameters"]["ef_reset_frequency_ghz"] == fine.x[0]
+    traces = fallback.get_figure("ef_frequency").to_dict()["data"]
+    assert any(trace["name"] == "Selected point" for trace in traces)
     assert shown_stages[-2:] == [("ef_coarse", 4, False), ("ef_fine", 5, False)]
-    assert not path.exists()
+    assert path.is_file()
 
-    drive = failed.data["f0g1_calibration"]
+    drive = fallback.data["f0g1_calibration"]
     assert isinstance(drive, module.F0G1DriveCalibration)
     entry = {
         "f0g1_amplitude": 0.8,
@@ -450,10 +475,10 @@ def test_ef_failure_returns_figures_and_can_be_retried(session, shown_stages, tm
     result = calibrate_f0g1_reset(
         session.exp,
         "Q064",
-        f0g1_calibration=drive,
+        f0g1_drive_calibration=drive,
         path=path,
         plot=True,
-        calibration_n_shots=1,
+        gef_calibration_n_shots=1,
     )
     assert result.data["success"] is True
     assert shown_stages == [("ef_coarse", 1, False), ("ef_fine", 3, True)]
@@ -484,11 +509,11 @@ def test_calibration_preserves_results_when_display_fails(
     assert show.call_count == 5
     assert result.get_figure("ef_frequency").data
     assert "Renderer unavailable" in caplog.text
-    assert result.data["success"] is (not unresolved_ef)
-    if unresolved_ef:
-        assert result.data["failed_stage"] == "ef_fine"
-        assert "sweep boundary" in result.data["message"]
-    assert path.exists() is (not unresolved_ef)
+    assert result.data["success"] is True
+    assert result.data["ef_sweeps"]["ef_fine"].selection.source == (
+        "measured_peak" if unresolved_ef else "fit"
+    )
+    assert path.is_file()
 
 
 def test_ef_fine_sweep_outside_band_can_resume(session, tmp_path):
@@ -499,8 +524,8 @@ def test_ef_fine_sweep_outside_band_can_resume(session, tmp_path):
         session.exp,
         "Q064",
         path=path,
-        ef_coarse_offsets_ghz=[0.084, 0.088, 0.092, 0.096, 0.099],
-        ef_fine_offsets_ghz=[-0.004, -0.002, 0, 0.002, 0.004, 0.008],
+        ef_coarse_offsets=[0.084, 0.088, 0.092, 0.096, 0.099],
+        ef_fine_offsets=[-0.004, -0.002, 0, 0.002, 0.004, 0.008],
         plot=False,
     )
 
@@ -511,6 +536,27 @@ def test_ef_fine_sweep_outside_band_can_resume(session, tmp_path):
     assert result.get_figure("ef_frequency").data
     assert all(label != "ef fine" for label, _, _ in session.state.batches)
     assert not path.exists()
+
+
+def test_ef_fit_failure_uses_the_maximum_after_refinement(
+    session, monkeypatch, tmp_path
+):
+    """Adopt a measured point from the merged fine sweep when the Gaussian fit fails."""
+    monkeypatch.setattr(
+        module, "curve_fit", Mock(side_effect=RuntimeError("fit failed"))
+    )
+    result = calibrate_f0g1_reset(
+        session.exp, "Q064", path=tmp_path / "reset.yaml", plot=False
+    )
+
+    assert result.data["success"] is True
+    sweeps = result.data["ef_sweeps"]
+    assert "ef_refinement" in sweeps
+    fine = sweeps["ef_fine"]
+    assert fine.fit is None
+    assert fine.selection.source == "measured_peak"
+    assert "did not converge" in fine.selection.reason
+    assert fine.selection.value == fine.x[np.argmax(fine.populations[:, 0])]
 
 
 def test_calibration_rejects_too_few_driven_durations_before_acquisition(session):
@@ -547,6 +593,68 @@ def test_decay_requires_four_distinct_positive_durations(session, shown_stages):
     assert shown_stages == [("f0g1_coarse", 1, False), ("f0g1_fine", 2, True)]
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "source"),
+    [
+        (0.8, "endpoint"),
+        (0.6, "endpoint_limited"),
+        (0.1, "endpoint_limited"),
+        (1.0, "endpoint_limited"),
+    ],
+)
+def test_decay_uses_the_endpoint_when_the_fit_fails(session, endpoint, source):
+    """Use a bounded endpoint estimate when the driven points show no net increase."""
+    session.state.f0g1_decay_ground = [0.1] + [endpoint] * 5
+    result = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
+
+    assert result.success
+    decay = result.sweeps["f0g1_decay"]
+    assert decay.fit is None
+    assert decay.selection is not None
+    assert decay.selection.source == source
+    assert decay.selection.reason is not None
+    if endpoint == 0.1:
+        assert "did not exceed the reference" in decay.selection.reason
+    if source == "endpoint_limited":
+        bound = "lower" if endpoint == 1.0 else "upper"
+        assert f"{bound} duration bound" in decay.selection.reason
+    longest = decay.x[-1] - 20
+    if endpoint in (0.1, 0.6):
+        expected = longest
+    elif endpoint == 1.0:
+        expected = decay.x[1] - 20
+    else:
+        expected = -longest / np.log((1 - endpoint) / 0.9)
+    assert result.tau_fg_ns == pytest.approx(expected, abs=1e-8)
+    traces = result.figures["f0g1_decay"].to_dict()["data"]
+    marker = next(t for t in traces if t["name"] == "Selected point")
+    assert marker["x"] == [decay.x[-1]]
+
+
+def test_decay_endpoint_can_use_the_first_driven_point_as_reference(
+    session, monkeypatch
+):
+    """Use elapsed time between driven points when the sweep has no drive-off sample."""
+    session.state.f0g1_decay_ground = [0.1, 0.25, 0.4, 0.6, 0.8]
+    monkeypatch.setattr(
+        acquisition, "curve_fit", Mock(side_effect=RuntimeError("unresolved decay"))
+    )
+    result = calibrate_f0g1_drive(
+        session.exp,
+        "Q064",
+        f0g1_decay_duration_factors=[0.25, 0.5, 1, 2, 4],
+        plot=False,
+    )
+
+    assert result.success
+    decay = result.sweeps["f0g1_decay"]
+    assert decay.x[0] > 0
+    assert decay.selection is not None
+    assert decay.selection.source == "endpoint"
+    expected = -(decay.x[-1] - decay.x[0]) / np.log(0.2 / 0.9)
+    assert result.tau_fg_ns == pytest.approx(expected, abs=1e-8)
+
+
 def test_f0g1_fine_fit_uses_the_contiguous_high_population_region(session):
     """Fit the broad Q084 peak beyond the immediate neighbors of its sampled maximum."""
     # Rounded populations from the Q084 fine sweep, with a 1 MHz step.
@@ -574,7 +682,7 @@ def test_f0g1_fine_fit_uses_the_contiguous_high_population_region(session):
         0.50337,
     ]
     result = calibrate_f0g1_drive(
-        session.exp, "Q064", f0g1_fine_offsets_ghz=np.arange(-10, 11) / 1000, plot=False
+        session.exp, "Q064", f0g1_fine_offsets=np.arange(-10, 11) / 1000, plot=False
     )
 
     assert result.success, result.message
@@ -611,7 +719,7 @@ def test_f0g1_fine_prefers_the_high_population_region_when_it_has_five_points(se
     ("ground", "offset_from_edge_ghz", "used_fit"),
     [
         ([0.15, 0.23, 0.31, 0.42, 0.50, 0.59, 0.63, 0.60, 0.64], -0.001208824, True),
-        ([0.15, 0.20, 0.588, 0.43, 0.53, 0.55, 0.582, 0.592, 0.60], -0.0015, False),
+        ([0.15, 0.20, 0.588, 0.43, 0.53, 0.55, 0.582, 0.592, 0.60], 0.0, False),
         ([0.03, 0.08, 0.13, 0.18, 0.23, 0.28, 0.36, 0.46, 0.60], 0.0, False),
     ],
     ids=["interior-vertex", "vertex-outside-window", "upward-fit"],
@@ -644,38 +752,42 @@ def test_f0g1_fine_can_resolve_a_peak_at_the_sweep_edge(
     ],
     ids=["constant", "flat-at-edge", "unresolved-right-flank"],
 )
-def test_f0g1_fine_rejects_unresolved_contrast(session, ground):
-    """Require a significant drop on each measured side of the peak."""
+def test_f0g1_fine_uses_measured_maximum_when_contrast_is_unresolved(session, ground):
+    """Continue to the decay sweep with the sampled maximum and mark it in the figure."""
     session.state.f0g1_fine_ground = ground
     result = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
 
-    assert result.failed_stage == "f0g1_fine"
-    assert result.message is not None
-    assert "contrast is unresolved" in result.message
-    assert result.frequency_ghz is None
+    assert result.success
+    fine = result.sweeps["f0g1_fine"]
+    peak = int(np.argmax(ground))
+    assert result.frequency_ghz == fine.x[peak]
+    assert fine.selection is not None
+    assert fine.selection.source == "measured_peak"
+    assert fine.selection.reason is not None
+    assert "contrast is unresolved" in fine.selection.reason
+    traces = result.figures["f0g1_frequency"].to_dict()["data"]
+    marker = next(t for t in traces if t["name"] == "Selected point")
+    assert marker["x"] == [fine.x[peak]]
+    assert marker["y"] == [ground[peak]]
 
 
-@pytest.mark.parametrize(
-    ("upper_bound", "expected_duration"), [(200.1, 200.0), (199.99999998, 199.6)]
-)
-def test_fine_duration_rounding_respects_user_bounds(
-    session, upper_bound, expected_duration
-):
-    """The fine acquisition stays below an upper bound between samples."""
-    result = calibrate_f0g1_drive(
-        session.exp, "Q064", f0g1_fine_duration_bounds_ns=(128, upper_bound), plot=False
-    )
+def test_fine_duration_reports_when_the_internal_limit_is_applied(session, caplog):
+    """Report a clipped fine duration and use it for the decay sweep."""
+    session.state.f0g1_tau = 6000
+    result = calibrate_f0g1_drive(session.exp, "Q064", plot=False)
 
-    assert result.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(
-        expected_duration
-    )
+    assert result.success
+    assert result.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(2048)
+    assert result.sweeps["f0g1_decay"].x[-1] == pytest.approx(8192)
+    assert "estimated f0g1 fine duration" in caplog.text
+    assert "using 2048 ns" in caplog.text
 
 
 def test_default_fine_duration_can_reach_two_ramps(session):
     """A short fine pulse still leaves enough driven points for the decay fit."""
     session.state.f0g1_tau = 28
     result = calibrate_f0g1_drive(
-        session.exp, "Q064", f0g1_coarse_duration_ns=32, plot=False
+        session.exp, "Q064", f0g1_coarse_duration=32, plot=False
     )
 
     assert result.success
@@ -683,27 +795,30 @@ def test_default_fine_duration_can_reach_two_ramps(session):
     np.testing.assert_allclose(result.sweeps["f0g1_decay"].x, [0, 32, 64, 96, 128])
 
 
-def test_impossible_fine_duration_bounds_fail_before_measuring(session):
-    """A duration interval with no sample-grid point fails before any acquisition."""
-    with pytest.raises(ValueError, match="sample grid"):
+def test_fine_duration_limit_must_allow_both_ramps(session):
+    """Reject ramps longer than the maximum fine pulse before acquisition."""
+    with pytest.raises(ValueError, match="allowing both ramps"):
         calibrate_f0g1_drive(
             session.exp,
             "Q064",
-            f0g1_fine_duration_bounds_ns=(200.01, 200.39),
+            ramp_duration=1024.4,
+            f0g1_coarse_duration=2050,
             plot=False,
         )
     assert not session.state.batches
 
 
-def test_gaussian_center_requires_data_on_both_flanks():
-    """A peak concentrated in one frequency bin cannot yield a calibrated center."""
-    frequencies = 3.8 + np.linspace(-0.004, 0.004, 33)
-    ground = 0.02 + 0.75 * np.exp(-0.5 * ((frequencies - 3.8) / 0.00004) ** 2)
-    sweep = _Sweep(
-        frequencies, np.tile(ground[:, None], (1, 3)), np.full((33, 3), 0.004), "GHz"
-    )
-    with pytest.raises(_UnresolvedCalibration, match="flanks"):
-        _gaussian_center(sweep, 16, fine_spacing_ghz=0.00025)
+def test_explicit_amplitude_and_target_rabi_frequency_are_mutually_exclusive(session):
+    """Reject simultaneous amplitude and Rabi-rate requests."""
+    with pytest.raises(ValueError, match="target_ge_equivalent_rabi_frequency"):
+        calibrate_f0g1_drive(
+            session.exp,
+            "Q064",
+            f0g1_amplitude=0.6,
+            target_ge_equivalent_rabi_frequency=0.4,
+            plot=False,
+        )
+    assert not session.state.batches
 
 
 def test_calibration_caps_coarse_ef_amplitude(session, tmp_path):
@@ -724,7 +839,7 @@ def test_invalid_sweep_band_is_rejected_before_acquisition(session):
     """A sweep outside the deployed band cannot reach the GEF measurement layer."""
     with pytest.raises(ValueError, match=r"Q064-f0g1.*range"):
         calibrate_f0g1_drive(
-            session.exp, "Q064", f0g1_coarse_offsets_ghz=[-0.12, 0.0, 0.06], plot=False
+            session.exp, "Q064", f0g1_coarse_offsets=[-0.12, 0.0, 0.06], plot=False
         )
     assert not session.state.batches
 

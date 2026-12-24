@@ -75,22 +75,29 @@ def _gef_result(sequences, e_population, calibration):
 
 
 @pytest.mark.parametrize(
-    ("options", "fine_duration", "tau", "saved_duration", "decay_points", "amplitude"),
+    (
+        "options",
+        "coarse_height",
+        "fine_duration",
+        "tau",
+        "saved_duration",
+        "decay_points",
+        "amplitude",
+    ),
     [
-        ({"g0e1_fine_duration_bounds_ns": (128, 2048)}, 132.8, 185.013, 1873.6, 6, 1.0),
+        ({}, 0.7, 132.8, 185.013, 1873.6, 6, 1.0),
         (
-            {
-                "g0e1_fine_duration_bounds_ns": (38.7, 38.8),
-                "ge_rabi_frequency_ghz": 0.4,
-            },
-            38.8,
-            55.013,
-            573.6,
-            5,
+            {"target_ge_equivalent_rabi_frequency": 0.4},
+            0.05,
+            2048,
+            1185.013,
+            11873.6,
+            6,
             0.8,
         ),
         (
-            {"g0e1_coarse_duration_ns": 32, "g0e1_amplitude": 0.65},
+            {"g0e1_coarse_duration": 32, "g0e1_amplitude": 0.65},
+            0.7,
             32,
             28.013,
             303.6,
@@ -98,13 +105,15 @@ def _gef_result(sequences, e_population, calibration):
             0.65,
         ),
     ],
-    ids=["explicit-bounds", "single-sample-grid-point", "default-two-ramps"],
+    ids=["default", "capped-fine-duration", "two-ramps"],
 )
 def test_calibration_saves_frequency_and_ten_decay_times(
     calibration_session,
     save_reset_settings,
     monkeypatch,
+    caplog,
     options,
+    coarse_height,
     fine_duration,
     tau,
     saved_duration,
@@ -160,7 +169,8 @@ def test_calibration_saves_frequency_and_ten_decay_times(
                 2 * np.pi * 0.4
             )
             np.testing.assert_allclose(frequencies, expected, atol=1e-12)
-            pe = 0.1 + 0.7 * np.exp(-0.5 * ((frequencies - frequency) / 0.004) ** 2)
+            height = coarse_height if index == 0 else 0.7
+            pe = 0.1 + height * np.exp(-0.5 * ((frequencies - frequency) / 0.004) ** 2)
         else:
             assert schedules[0].duration == pytest.approx(256)
             assert schedules[0].get_pulse_ranges(["Q00-g0e1"])["Q00-g0e1"] == []
@@ -198,14 +208,17 @@ def test_calibration_saves_frequency_and_ten_decay_times(
         exp.calc_control_amplitude.assert_not_called()
     else:
         exp.calc_control_amplitude.assert_called_once_with(
-            "Q00", options.get("ge_rabi_frequency_ghz", 1.0)
+            "Q00", options.get("target_ge_equivalent_rabi_frequency", 1.0)
         )
     assert [len(batch) for batch in batches] == [16, 13, decay_points]
     assert result.data["success"] is True
     assert result.data["tau_ge_ns"] == pytest.approx(tau)
+    if fine_duration == 2048:
+        assert "estimated g0e1 fine duration" in caplog.text
+        assert "using 2048 ns" in caplog.text
     decay = result.data["sweeps"]["g0e1_decay"]
     assert result.data["sweeps"]["g0e1_coarse"].drive_duration_ns == pytest.approx(
-        options.get("g0e1_coarse_duration_ns", 256)
+        options.get("g0e1_coarse_duration", 256)
     )
     assert result.data["sweeps"]["g0e1_fine"].drive_duration_ns == pytest.approx(
         fine_duration
@@ -221,7 +234,7 @@ def test_calibration_saves_frequency_and_ten_decay_times(
         annotation.text for annotation in frequency_figure.layout.annotations
     ]
     assert f"g0e1 amp {amplitude:g}" in coarse_title
-    assert f"Drive {options.get('g0e1_coarse_duration_ns', 256):g} ns" in coarse_title
+    assert f"Drive {options.get('g0e1_coarse_duration', 256):g} ns" in coarse_title
     assert f"Drive {fine_duration:g} ns" in fine_title
     traces = figure.to_dict()["data"]
     assert figure.layout.width == 600
@@ -266,9 +279,9 @@ def test_calibration_saves_frequency_and_ten_decay_times(
             5.593261117,
             (2, 11),
         ),
-        ([0.20] + [0.50] * 7 + [0.20] * 5, 5.588, None),
-        ([0.50] * 5 + [0.20] * 8, 5.585, None),
-        ([0.20] * 8 + [0.50] * 5, 5.597, None),
+        ([0.20] + [0.50] * 7 + [0.20] * 5, 5.5835, None),
+        ([0.50] * 5 + [0.20] * 8, 5.582, None),
+        ([0.20] * 8 + [0.50] * 5, 5.594, None),
         (
             [
                 0.11,
@@ -285,7 +298,7 @@ def test_calibration_saves_frequency_and_ten_decay_times(
                 0.592,
                 0.60,
             ],
-            5.5985,
+            5.600,
             None,
         ),
     ],
@@ -358,7 +371,11 @@ def test_calibration_uses_the_selected_fine_frequency_for_decay(
             TypeError("Rabi frequency is None."),
             r"obtain_rabi_params.*g0e1_amplitude",
         ),
-        ({"g0e1_amplitude": 0.8, "ge_rabi_frequency_ghz": 0.4}, None, "Specify either"),
+        (
+            {"g0e1_amplitude": 0.8, "target_ge_equivalent_rabi_frequency": 0.4},
+            None,
+            "Specify either",
+        ),
     ],
 )
 def test_calibration_rejects_unusable_drive_amplitude(
@@ -416,7 +433,7 @@ def test_decay_fit_uses_the_first_driven_point_as_its_time_origin():
 
 @pytest.mark.parametrize(
     ("frequency_options", "reference"),
-    [({}, 5.6), ({"reference_frequency_ghz": 5.61}, 5.61)],
+    [({}, 5.6), ({"g0e1_coarse_center_frequency": 5.61}, 5.61)],
 )
 def test_recalibration_uses_selected_reference_with_a_saved_frequency_and_alias(
     calibration_session, save_reset_settings, monkeypatch, frequency_options, reference

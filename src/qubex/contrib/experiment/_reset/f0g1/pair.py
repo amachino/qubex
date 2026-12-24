@@ -276,9 +276,9 @@ def evaluate_f0g1_pair_reset(
     target_qubit: str,
     *,
     path: Path | str | None = None,
-    calibration: Mapping[str, GefPopulationCalibration] | None = None,
+    gef_calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_PAIR_EVALUATION_SHOTS,
-    calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
+    gef_calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
     shot_interval: float | None = None,
     enable_tqdm: bool = True,
     plot: bool = True,
@@ -294,19 +294,20 @@ def evaluate_f0g1_pair_reset(
         Ordered qubit labels of the pair reset.
     path : Path | str | None, optional
         Saved f0g1 settings. Defaults to `.calibration/<system_id>/f0g1_reset.yaml`.
-    calibration : Mapping[str, GefPopulationCalibration] | None, optional
-        Reusable GEF calibration for the two qubits. When omitted, calibrate once.
+    gef_calibration : Mapping[str, GefPopulationCalibration] | None, optional
+        Reusable GEF population estimation calibration for both qubits.
+        Defaults to None, which acquires a calibration.
     n_shots : int, optional
         Shots per initial-state pair and GEF measurement configuration.
         Defaults to 16384.
-    calibration_n_shots : int, optional
-        Shots per GEF calibration configuration. Defaults to 8192.
+    gef_calibration_n_shots : int, optional
+        Shots per GEF configuration for a new calibration. Defaults to 8192.
     shot_interval : float | None, optional
         Shot interval in ns. Defaults to the configured measurement interval.
     enable_tqdm : bool, optional
-        Whether to show acquisition progress.
+        Show GEF acquisition progress. Defaults to True.
     plot : bool, optional
-        Whether to display the returned heatmaps.
+        Display the returned heatmaps. Defaults to True.
 
     Returns
     -------
@@ -327,14 +328,15 @@ def evaluate_f0g1_pair_reset(
     n_shots = _resolve_shot_count(
         n_shots, name="n_shots", default=_DEFAULT_PAIR_EVALUATION_SHOTS
     )
-    if calibration is None:
-        calibration_n_shots = _resolve_shot_count(
-            calibration_n_shots,
-            name="calibration_n_shots",
+    calibration_shots = None
+    if gef_calibration is None:
+        calibration_shots = _resolve_shot_count(
+            gef_calibration_n_shots,
+            name="gef_calibration_n_shots",
             default=_DEFAULT_CALIBRATION_N_SHOTS,
         )
     else:
-        calibration = _validate_calibration(targets, calibration)
+        gef_calibration = _validate_calibration(targets, gef_calibration)
     interval = _resolve_shot_interval(exp, shot_interval)
     for option, value in (("plot", plot), ("enable_tqdm", enable_tqdm)):
         if not isinstance(value, bool):
@@ -360,9 +362,9 @@ def evaluate_f0g1_pair_reset(
             exp,
             targets=targets,
             sequences=sequences,
-            calibration=calibration,
+            calibration=gef_calibration,
             n_shots=n_shots,
-            calibration_n_shots=calibration_n_shots,
+            calibration_n_shots=calibration_shots,
             shot_interval=interval,
             n_bootstrap=0,
             enable_tqdm=enable_tqdm,
@@ -394,6 +396,12 @@ def evaluate_f0g1_pair_reset(
     )
     if plot:
         figure.show()
+    measurement_options = dict(
+        cast(Mapping[str, object], acquisition.data["measurement_options"])
+    )
+    measurement_options["gef_calibration_n_shots"] = measurement_options.pop(
+        "calibration_n_shots"
+    )
     return Result(
         data={
             "control_qubit": control_qubit,
@@ -405,7 +413,7 @@ def evaluate_f0g1_pair_reset(
             "residual_excitation": residual_excitation,
             "residual_excitation_standard_error": standard_error,
             "calibration": acquisition.data["calibration"],
-            "measurement_options": acquisition.data["measurement_options"],
+            "measurement_options": measurement_options,
         },
         figure=figure,
     )

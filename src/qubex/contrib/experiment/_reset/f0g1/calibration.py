@@ -18,9 +18,9 @@ from qubex.contrib.experiment._reset.calibration import (
     _MIN_FINE_FIT_POINTS,
     _CalibrationAcquisition,
     _decay_factors,
-    _decay_time,
     _fine_peak_frequency,
     _grid,
+    _measured_peak_frequency,
     _peak_index,
     _positive,
     _resolve_drive_amplitude,
@@ -224,7 +224,7 @@ def _find_f0g1_frequency(
     fine_offsets: NDArray[np.float64],
     coarse_duration: float,
     target_population: float,
-    duration_bounds: tuple[float, float],
+    fine_duration_limit: float,
 ) -> tuple[float, float]:
     """Resolve the single-tone frequency with a contrast-adjusted fine sweep."""
     stage = "f0g1_coarse"
@@ -235,7 +235,11 @@ def _find_f0g1_frequency(
     peak = _peak_index(coarse, 0, stage)
     ground = float(coarse.populations[peak, 0])
     duration = run.estimate_fine_duration(
-        coarse_duration, ground, target_population, duration_bounds
+        coarse_duration,
+        ground,
+        target_population,
+        limit=fine_duration_limit,
+        tone_name="f0g1",
     )
     stage = "f0g1_fine"
     with run.show_stage(stage):
@@ -264,7 +268,7 @@ def _measure_f0g1_decay(
             "Drive duration (ns)",
             [(float(time), (tone,)) for time in durations],
         )
-        return _decay_time(sweep, 0, stage)
+        return run.decay_time(sweep, 0, stage)
 
 
 def calibrate_f0g1_drive(
@@ -272,19 +276,18 @@ def calibrate_f0g1_drive(
     target: str,
     *,
     f0g1_amplitude: float | None = None,
-    ge_rabi_frequency_ghz: float | None = None,
-    reference_frequency_ghz: float | None = None,
-    ramp_duration_ns: float = 16,
-    wait_duration_ns: float = 256,
-    f0g1_coarse_offsets_ghz: ArrayLike = _F0G1_COARSE_OFFSETS,
-    f0g1_coarse_duration_ns: float = _DEFAULT_F0G1_COARSE_DURATION_NS,
-    f0g1_fine_offsets_ghz: ArrayLike = _F0G1_FINE_OFFSETS,
+    target_ge_equivalent_rabi_frequency: float | None = None,
+    f0g1_coarse_center_frequency: float | None = None,
+    ramp_duration: float = 16,
+    wait_duration: float = 256,
+    f0g1_coarse_offsets: ArrayLike = _F0G1_COARSE_OFFSETS,
+    f0g1_coarse_duration: float = _DEFAULT_F0G1_COARSE_DURATION_NS,
+    f0g1_fine_offsets: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
-    f0g1_fine_duration_bounds_ns: tuple[float, float] | None = None,
     f0g1_decay_duration_factors: ArrayLike | None = None,
-    calibration: Mapping[str, GefPopulationCalibration] | None = None,
+    gef_calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
-    calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
+    gef_calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
     shot_interval: float | None = None,
     enable_tqdm: bool = True,
     plot: bool = True,
@@ -297,46 +300,53 @@ def calibrate_f0g1_drive(
     exp, target : Experiment, str
         Connected and configured experiment and active qubit label.
     f0g1_amplitude : float or None
-        Explicit normalized drive amplitude in (0, 1). Specify either this
-        amplitude or `ge_rabi_frequency_ghz`.
-    ge_rabi_frequency_ghz : float or None
-        GE-equivalent Rabi frequency used to calculate the drive amplitude.
-        Defaults to 1.0 GHz when no amplitude is supplied. The calculated
-        amplitude is capped at 0.95 to leave room for the EF tone.
-    reference_frequency_ghz : float or None
-        Absolute RF reference for the coarse f0g1 sweep. Defaults to the
+        Normalized drive amplitude in (0, 1). Defaults to None, which uses
+        the GE-equivalent target Rabi frequency.
+    target_ge_equivalent_rabi_frequency : float or None
+        Target GE Rabi frequency in GHz for converting to the f0g1 amplitude
+        using the stored GE Rabi calibration. Defaults to 1.0 GHz when neither
+        drive option is given. The converted amplitude is capped at 0.95 to
+        leave room for the EF tone. Specify at most one drive option.
+    f0g1_coarse_center_frequency : float or None
+        Absolute center of the coarse f0g1 sweep in GHz. Defaults to the
         configured GE plus EF frequencies minus the configured readout frequency.
-    ramp_duration_ns, wait_duration_ns : float
-        Time of each ramp and the post-drive wait in ns.
-    f0g1_coarse_offsets_ghz, f0g1_fine_offsets_ghz : array_like
-        Offsets relative to the coarse reference and to the coarse peak, respectively.
-        The default coarse sweep spans ±60 MHz in 6 MHz steps. The default
-        fine sweep spans ±6 MHz in 1.5 MHz steps.
+    ramp_duration, wait_duration : float
+        Duration of each ramp and of the post-drive wait, in ns. Defaults to
+        16 ns and 256 ns, respectively.
+    f0g1_coarse_offsets, f0g1_fine_offsets : array_like
+        Offsets in GHz relative to the coarse center and the coarse peak,
+        respectively. Default sweeps span ±60 MHz in 6 MHz steps (coarse)
+        and ±6 MHz in 1.5 MHz steps (fine).
         The fine fit uses the contiguous region around the ground population peak
         at or above 80% of its value. If this region has fewer than five samples,
         use a five-sample window around the peak. If the fit has no maximum
-        inside its window, use the measured frequency nearest the center of the
-        contiguous region within two percentage points of the peak.
-    f0g1_coarse_duration_ns : float
-        Coarse pulse duration including the ramps. Defaults to 256 ns.
-    f0g1_fine_target_population, f0g1_fine_duration_bounds_ns : float, tuple or None
-        Desired ground population and allowed interval for fine pulse duration.
-        By default the bounds are two ramps and 2048 ns.
+        inside its window or the peak contrast is unresolved, use the measured
+        frequency with the largest ground population.
+    f0g1_coarse_duration : float
+        Coarse drive duration in ns including the ramps. Defaults to 256 ns.
+    f0g1_fine_target_population : float
+        Target ground population used to estimate the fine drive duration.
+        Defaults to 0.5. The duration is at least two ramps and at most 2048 ns
+        on the sampling grid. Estimates above that limit are logged and capped.
     f0g1_decay_duration_factors : array_like or None
-        Multipliers of the fine duration. Zero measures a drive-off reference
-        with the same post-drive wait. The fit uses at least four distinct
-        positive durations on the sample grid. The default grid adds a point
-        at three times the fine duration if needed.
-    calibration : Mapping | None
-        Optional reusable GEF calibration keyed by qubit.
-    n_shots, calibration_n_shots : int
-        Shots per GEF measurement and calibration configuration, respectively.
-    shot_interval : float | None
+        Multipliers of the fine drive duration. Defaults to
+        (0, 0.25, 0.5, 1, 2, 4). Zero measures a drive-off reference with the
+        same post-drive wait. The fit requires four distinct positive durations
+        on the sampling grid. The default sweep adds a point at three times
+        the fine duration if needed. An unresolved fit uses a bounded estimate
+        from the final measured population.
+    gef_calibration : Mapping[str, GefPopulationCalibration] or None
+        GEF population estimation calibration keyed by qubit. Defaults to
+        None, which acquires the calibration.
+    n_shots, gef_calibration_n_shots : int
+        Shots per sweep point and per GEF calibration configuration.
+        Defaults to 2048 and 8192, respectively.
+    shot_interval : float or None
         Shot interval in ns. Defaults to the configured measurement interval.
     enable_tqdm : bool
-        Show acquisition progress.
+        Show acquisition progress. Defaults to True.
     plot : bool
-        Display each measured stage as it completes, including any available fit.
+        Display each completed stage with any available fit. Defaults to True.
 
     Returns
     -------
@@ -352,21 +362,19 @@ def calibrate_f0g1_drive(
     """
     if _positive("f0g1_fine_target_population", f0g1_fine_target_population) >= 1:
         raise ValueError("f0g1_fine_target_population must be between zero and one.")
-    coarse_offsets = _grid("f0g1_coarse_offsets_ghz", f0g1_coarse_offsets_ghz)
-    fine_offsets = _grid(
-        "f0g1_fine_offsets_ghz", f0g1_fine_offsets_ghz, _MIN_FINE_FIT_POINTS
-    )
+    coarse_offsets = _grid("f0g1_coarse_offsets", f0g1_coarse_offsets)
+    fine_offsets = _grid("f0g1_fine_offsets", f0g1_fine_offsets, _MIN_FINE_FIT_POINTS)
     factors = _decay_factors("f0g1_decay_duration_factors", f0g1_decay_duration_factors)
 
     _validate_diagnostic_carriers(exp, [target], extra_channels=(f"{target}-f0g1",))
     run = _CalibrationRun(
         exp,
         target,
-        ramp_duration_ns=ramp_duration_ns,
-        wait_duration_ns=wait_duration_ns,
-        calibration=calibration,
+        ramp_duration_ns=ramp_duration,
+        wait_duration_ns=wait_duration,
+        calibration=gef_calibration,
         n_shots=n_shots,
-        calibration_n_shots=calibration_n_shots,
+        calibration_n_shots=gef_calibration_n_shots,
         shot_interval=shot_interval,
         enable_tqdm=enable_tqdm,
         plot=plot,
@@ -376,23 +384,21 @@ def calibrate_f0g1_drive(
         target,
         amplitude_name="f0g1_amplitude",
         amplitude=f0g1_amplitude,
-        ge_rabi_frequency_ghz=ge_rabi_frequency_ghz,
+        target_ge_equivalent_rabi_frequency=target_ge_equivalent_rabi_frequency,
         default_ge_rabi_frequency_ghz=_DEFAULT_GE_RABI_FREQUENCY_GHZ,
         automatic_limit=0.95,
     )
     if amplitude >= 1:
         raise ValueError("f0g1_amplitude must leave room for the ef reset tone.")
     coarse_duration = _grid_duration(
-        "f0g1_coarse_duration_ns",
-        _positive("f0g1_coarse_duration_ns", f0g1_coarse_duration_ns),
+        "f0g1_coarse_duration",
+        _positive("f0g1_coarse_duration", f0g1_coarse_duration),
         run.period,
     )
     if coarse_duration < 2 * run.ramp:
-        raise ValueError("f0g1_coarse_duration_ns must allow for both ramps.")
-    fine_bounds = run.fine_duration_bounds(
-        "f0g1_fine_duration_bounds_ns", f0g1_fine_duration_bounds_ns
-    )
-    reference = reference_frequency_ghz
+        raise ValueError("f0g1_coarse_duration must allow for both ramps.")
+    fine_duration_limit = run.fine_duration_limit()
+    reference = f0g1_coarse_center_frequency
     if reference is None:
         ge = exp.targets[exp.ctx.resolve_ge_label(target)].frequency
         ef = exp.targets[exp.ctx.resolve_ef_label(target)].frequency
@@ -403,7 +409,9 @@ def calibrate_f0g1_drive(
             - _positive("readout frequency", readout)
         )
     tone = _ResetTone(
-        f"{target}-f0g1", _positive("reference_frequency_ghz", reference), amplitude
+        f"{target}-f0g1",
+        _positive("f0g1_coarse_center_frequency", reference),
+        amplitude,
     )
     frequency = tau = None
     failed_stage = message = None
@@ -415,7 +423,7 @@ def calibrate_f0g1_drive(
             fine_offsets,
             coarse_duration,
             f0g1_fine_target_population,
-            fine_bounds,
+            fine_duration_limit,
         )
         tau = _measure_f0g1_decay(
             run, replace(tone, carrier_ghz=frequency), duration, factors
@@ -452,6 +460,7 @@ def _join_sweeps(first: _Sweep, second: _Sweep) -> _Sweep:
             order
         ],
         fit=None,
+        selection=None,
     )
 
 
@@ -471,28 +480,18 @@ def _gaussian_center(sweep: _Sweep, index: int, *, fine_spacing_ghz: float) -> f
     span = float(np.ptp(dx))
     minimum_width = float(np.min(np.diff(dx))) / 2
     try:
-        params, covariance = curve_fit(
+        params, _ = curve_fit(
             _gaussian,
             dx,
             y,
             p0=(baseline, float(y[index] - baseline), 0, span / 8),
             bounds=((0, 0, dx[0], minimum_width), (1, 1, dx[-1], span)),
         )
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         raise _UnresolvedCalibration("ef_fine: Gaussian fit did not converge.") from exc
-    fitted_baseline, _, center, width = params
-    above_baseline = y - fitted_baseline > 2 * sweep.standard_error[:, 0]
-    if not np.any(above_baseline[:index]) or not np.any(above_baseline[index + 1 :]):
-        raise _UnresolvedCalibration("ef_fine: peak flanks are unresolved.")
-    if (
-        not dx[0] < center < dx[-1]
-        or abs(center) * 1e-3 > fine_spacing_ghz
-        or not minimum_width < width < span
-        or not np.isfinite(covariance[2, 2])
-    ):
-        raise _UnresolvedCalibration(
-            "ef_fine: fitted peak center or width is unresolved."
-        )
+    center = params[2]
+    if not dx[0] < center < dx[-1] or abs(center) * 1e-3 > fine_spacing_ghz:
+        raise _UnresolvedCalibration("ef_fine: fitted peak center is unresolved.")
     fine = np.linspace(dx[0], dx[-1], 201)
     sweep.fit = (reference + fine * 1e-3, _gaussian(fine, *params))
     return float(reference + center * 1e-3)
@@ -505,7 +504,7 @@ def _calibrate_ef_tone(
     amplitudes: dict[str, float],
     coarse_offsets: NDArray[np.float64],
     fine_offsets: NDArray[np.float64],
-    refinement_offsets: NDArray[np.float64] | None,
+    refine_ef_frequency: bool,
     coarse_duration: float,
     fine_duration: float,
 ) -> float:
@@ -526,22 +525,30 @@ def _calibrate_ef_tone(
         fine = run.frequency_sweep(
             stage, "e", (f0g1,), ef, candidate + fine_offsets, fine_duration
         )
-        peak = _peak_index(fine, 0, stage)
-        fine_spacing_ghz = float(np.median(np.diff(fine_offsets)))
-        if refinement_offsets is None:
-            refinement_offsets = fine_spacing_ghz * np.array([-1.5, -0.5, 0.5, 1.5])
-        extra = fine.x[peak] + refinement_offsets
-        extra = extra[(extra > fine.x[0]) & (extra < fine.x[-1])]
-        extra = extra[
-            ~np.any(np.isclose(extra[:, None], fine.x, atol=1e-12, rtol=0), axis=1)
-        ]
-        if extra.size:
-            added = run.frequency_sweep(
-                "ef_refinement", "e", (f0g1,), ef, extra, fine_duration
-            )
-            fine = run.sweeps[stage] = _join_sweeps(fine, added)
+        try:
             peak = _peak_index(fine, 0, stage)
-        return _gaussian_center(fine, peak, fine_spacing_ghz=fine_spacing_ghz)
+        except _UnresolvedCalibration as exc:
+            return _measured_peak_frequency(fine, 0, str(exc))
+        fine_spacing_ghz = float(np.median(np.diff(fine_offsets)))
+        added = None
+        if refine_ef_frequency:
+            extra = fine.x[peak] + fine_spacing_ghz * np.array([-1.5, -0.5, 0.5, 1.5])
+            extra = extra[(extra > fine.x[0]) & (extra < fine.x[-1])]
+            extra = extra[
+                ~np.any(np.isclose(extra[:, None], fine.x, atol=1e-12, rtol=0), axis=1)
+            ]
+            if extra.size:
+                added = run.frequency_sweep(
+                    "ef_refinement", "e", (f0g1,), ef, extra, fine_duration
+                )
+                fine = run.sweeps[stage] = _join_sweeps(fine, added)
+        try:
+            if added is not None:
+                peak = _peak_index(fine, 0, stage)
+            frequency = _gaussian_center(fine, peak, fine_spacing_ghz=fine_spacing_ghz)
+        except _UnresolvedCalibration as exc:
+            return _measured_peak_frequency(fine, 0, str(exc))
+        return fine.select(frequency, "fit")
 
 
 def calibrate_f0g1_reset(
@@ -549,29 +556,28 @@ def calibrate_f0g1_reset(
     target: str,
     *,
     path: Path | str | None = None,
-    f0g1_calibration: F0G1DriveCalibration | None = None,
+    f0g1_drive_calibration: F0G1DriveCalibration | None = None,
     f0g1_amplitude: float | None = None,
-    ge_rabi_frequency_ghz: float | None = None,
-    reference_frequency_ghz: float | None = None,
+    target_ge_equivalent_rabi_frequency: float | None = None,
+    f0g1_coarse_center_frequency: float | None = None,
     drive_duration_factor: float = 20.0,
-    ramp_duration_ns: float = 16,
-    wait_duration_ns: float = 256,
-    f0g1_coarse_offsets_ghz: ArrayLike = _F0G1_COARSE_OFFSETS,
-    f0g1_coarse_duration_ns: float = _DEFAULT_F0G1_COARSE_DURATION_NS,
-    f0g1_fine_offsets_ghz: ArrayLike = _F0G1_FINE_OFFSETS,
+    ramp_duration: float = 16,
+    wait_duration: float = 256,
+    f0g1_coarse_offsets: ArrayLike = _F0G1_COARSE_OFFSETS,
+    f0g1_coarse_duration: float = _DEFAULT_F0G1_COARSE_DURATION_NS,
+    f0g1_fine_offsets: ArrayLike = _F0G1_FINE_OFFSETS,
     f0g1_fine_target_population: float = 0.5,
-    f0g1_fine_duration_bounds_ns: tuple[float, float] | None = None,
     f0g1_decay_duration_factors: ArrayLike | None = None,
     ef_reset_rabi_scale: float = 1.0,
-    ef_coarse_rabi_frequency_ghz: float = 0.004,
-    ef_coarse_offsets_ghz: ArrayLike = _EF_COARSE_OFFSETS,
+    ef_coarse_rabi_frequency: float = 0.004,
+    ef_coarse_offsets: ArrayLike = _EF_COARSE_OFFSETS,
     ef_coarse_duration_factor: float = 5.0,
-    ef_fine_offsets_ghz: ArrayLike | None = None,
+    ef_fine_offsets: ArrayLike | None = None,
     ef_fine_duration_factor: float = 5.0,
-    ef_refinement_offsets_ghz: ArrayLike | None = None,
-    calibration: Mapping[str, GefPopulationCalibration] | None = None,
+    refine_ef_frequency: bool = True,
+    gef_calibration: Mapping[str, GefPopulationCalibration] | None = None,
     n_shots: int = _DEFAULT_N_SHOTS,
-    calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
+    gef_calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
     shot_interval: float | None = None,
     enable_tqdm: bool = True,
     plot: bool = True,
@@ -585,58 +591,104 @@ def calibrate_f0g1_reset(
         Connected and configured experiment and active qubit label.
     path : Path | str | None
         Output file. Defaults to `.calibration/<system_id>/f0g1_reset.yaml`.
-    f0g1_calibration : F0G1DriveCalibration | None
-        Resume at ef using a successful single-tone result, including its
-        ramp, wait and GEF calibration.
-    f0g1_amplitude, ge_rabi_frequency_ghz : float or None
-        Set the normalized amplitude or GE-equivalent Rabi frequency for a
-        new single-tone calibration as in `calibrate_f0g1_drive`.
-    reference_frequency_ghz : float or None
-        Absolute RF reference for a new single-tone f0g1 sweep. See
-        `calibrate_f0g1_drive` for how the default reference is estimated.
+    f0g1_drive_calibration : F0G1DriveCalibration or None
+        Successful single-tone result from `calibrate_f0g1_drive()` for the
+        same system and qubit. Uses its f0g1 frequency, amplitude, time constant
+        and timings to start directly at EF calibration. Defaults to None,
+        which performs both calibrations.
+    f0g1_amplitude : float or None
+        Normalized f0g1 amplitude in (0, 1). Defaults to None, which uses
+        the GE-equivalent target Rabi frequency.
+    target_ge_equivalent_rabi_frequency : float or None
+        Target GE Rabi frequency in GHz for converting to the f0g1 amplitude
+        using the stored GE Rabi calibration. Defaults to 1.0 GHz when neither
+        drive option is given. The converted amplitude is capped at 0.95.
+        Specify at most one drive option.
+    f0g1_coarse_center_frequency : float or None
+        Absolute center of the coarse f0g1 sweep in GHz. Defaults to the
+        configured GE plus EF frequencies minus the configured readout frequency.
     drive_duration_factor : float
-        Target effective drive time in units of the fitted single-tone decay time.
-        The saved pulse length includes the ramp correction.
-    f0g1_fine_duration_bounds_ns : tuple or None
-        Bounds on the single-tone fine pulse duration. Defaults to two ramps
-        and 2048 ns.
+        Effective drive time of the saved reset in units of the f0g1 time
+        constant. Defaults to 20.0. The saved pulse length includes the ramp
+        correction.
+    ramp_duration, wait_duration : float
+        Duration of each ramp and of the post-drive wait, in ns. Defaults to
+        16 ns and 256 ns, respectively.
+    f0g1_coarse_offsets, f0g1_fine_offsets : array_like
+        Offsets in GHz relative to the coarse center and the coarse peak,
+        respectively. Default sweeps span ±60 MHz in 6 MHz steps (coarse)
+        and ±6 MHz in 1.5 MHz steps (fine).
+    f0g1_coarse_duration : float
+        Coarse f0g1 drive duration in ns including the ramps. Defaults to 256 ns.
+    f0g1_fine_target_population : float
+        Target ground population used to estimate the fine drive duration.
+        Defaults to 0.5. The duration is at least two ramps and at most 2048 ns
+        on the sampling grid. Estimates above that limit are logged and capped.
+    f0g1_decay_duration_factors : array_like or None
+        Multipliers of the fine drive duration. Defaults to
+        (0, 0.25, 0.5, 1, 2, 4), with zero measuring a drive-off reference.
+        The default sweep adds 3 if needed to yield four distinct positive
+        durations on the sampling grid.
     ef_reset_rabi_scale : float
-        Multiplier of `1 / (4 * pi * tau_fg_ns)` for the production ef Rabi frequency.
-    ef_coarse_rabi_frequency_ghz : float
-        Rabi frequency used to calculate the coarse probe amplitude.
-    ef_coarse_offsets_ghz : array_like
-        Offsets from the configured EF carrier. Defaults to -48 to +12 MHz
-        in 4 MHz steps.
-    ef_fine_offsets_ghz : array_like or None
-        Offsets from the coarse peak. By default, take 13 equally spaced points
-        with half-width `max(0.004, 0.002 + 2 * w)` GHz. The width scale `w`
-        is the largest of the applied EF Rabi frequency, half the inverse fine
-        pulse duration, and `1 / (4 * pi * tau_fg_ns)`, all in GHz.
-    ef_refinement_offsets_ghz : array_like or None
-        Offsets from the fine peak. Defaults to ±0.5 and ±1.5 times the median
-        spacing of the fine grid. An empty grid skips refinement.
-    ef_coarse_duration_factor, ef_fine_duration_factor : float
-        Coarse and fine pulse lengths in units of the single-tone decay time.
-    calibration : Mapping | None
-        Optional GEF calibration for acquisition, including after resuming at ef.
+        Multiplier of `1 / (4 * pi * tau_fg_ns)` for the production EF Rabi
+        frequency in GHz. Defaults to 1.0.
+    ef_coarse_rabi_frequency : float
+        Rabi frequency in GHz for converting to the coarse EF probe amplitude.
+        Defaults to 0.004 GHz.
+    ef_coarse_offsets : array_like
+        Offsets in GHz from the configured EF carrier. Defaults to -48 to
+        +12 MHz in 4 MHz steps.
+    ef_coarse_duration_factor : float
+        Coarse EF drive duration in units of the f0g1 time constant. Defaults
+        to 5.0. The drive includes the ramps and precedes the post-drive wait.
+    ef_fine_offsets : array_like or None
+        Offsets in GHz from the coarse EF candidate. Defaults to 13 equally
+        spaced points with half-width `max(0.004, 0.002 + 2 * w)` GHz. The
+        width scale `w` is the largest of the applied EF Rabi frequency, half
+        the inverse fine drive duration, and `1 / (4 * pi * tau_fg_ns)`, all
+        in GHz. An unresolved peak or fit uses the measured frequency with
+        the largest ground population.
+    ef_fine_duration_factor : float
+        Fine and refinement EF drive duration in units of the f0g1 time
+        constant. Defaults to 5.0. The drive includes the ramps and precedes
+        the post-drive wait.
+    refine_ef_frequency : bool
+        Add up to four unmeasured points within the fine sweep at ±0.5 and
+        ±1.5 times its median spacing from the measured peak. Defaults to True.
+    gef_calibration : Mapping[str, GefPopulationCalibration] or None
+        GEF population estimation calibration keyed by qubit. Defaults to None,
+        which reuses the single-tone result's GEF calibration when available
+        and acquires it otherwise.
+    n_shots, gef_calibration_n_shots : int
+        Shots per sweep point and per GEF calibration configuration.
+        Defaults to 2048 and 8192, respectively.
+    shot_interval : float or None
+        Shot interval in ns. Defaults to the configured measurement interval.
+    enable_tqdm : bool
+        Show acquisition progress. Defaults to True.
     plot : bool
-        Display each newly measured stage as it completes, including any available
-        fit. The EF fine figure includes any acquired refinement points.
+        Display each completed stage with any available fit. The EF fine figure
+        includes any added refinement points. Defaults to True.
 
     Returns
     -------
     Result
         Measured sweeps, figures, success status, and `data["f0g1_calibration"]`
-        for resuming after an unresolved ef peak. A successful result includes
-        the saved parameters and output path.
+        for reusing the single-tone calibration in another EF scan. Each fine
+        or decay sweep records the adopted estimate in its `selection` attribute.
+        A successful result includes the saved parameters and output path.
 
     Notes
     -----
-    Single-tone and acquisition options follow `calibrate_f0g1_drive()`.
-    May deploy reset-tone aliases. Limits both ef amplitudes to the remaining
+    Single-tone sweep settings apply when measuring f0g1. Resuming at EF
+    uses the original ramp and wait durations. EF requires stored Rabi
+    calibration to convert the desired Rabi frequencies into amplitudes.
+    May deploy reset-tone aliases. Limits both EF amplitudes to the remaining
     port budget and merges the target entry into the YAML on success.
     Temporary frequency overrides on either reset tone raise an error.
     """
+    if not isinstance(refine_ef_frequency, bool):
+        raise TypeError("refine_ef_frequency must be boolean.")
     _configured_backend(exp, target)
     _validate_diagnostic_carriers(
         exp, [target], extra_channels=(f"{target}-f0g1", f"{target}-ef-reset")
@@ -646,21 +698,14 @@ def calibrate_f0g1_reset(
     _load_or_create_reset_file(destination, system_id)
     drive_factor = _positive("drive_duration_factor", drive_duration_factor)
     rabi_scale = _positive("ef_reset_rabi_scale", ef_reset_rabi_scale)
-    coarse_rate = _positive(
-        "ef_coarse_rabi_frequency_ghz", ef_coarse_rabi_frequency_ghz
-    )
+    coarse_rate = _positive("ef_coarse_rabi_frequency", ef_coarse_rabi_frequency)
     coarse_factor = _positive("ef_coarse_duration_factor", ef_coarse_duration_factor)
     fine_factor = _positive("ef_fine_duration_factor", ef_fine_duration_factor)
-    coarse_offsets = _grid("ef_coarse_offsets_ghz", ef_coarse_offsets_ghz)
+    coarse_offsets = _grid("ef_coarse_offsets", ef_coarse_offsets)
     fine_offsets = (
         None
-        if ef_fine_offsets_ghz is None
-        else _grid("ef_fine_offsets_ghz", ef_fine_offsets_ghz, 5)
-    )
-    refinement_offsets = (
-        None
-        if ef_refinement_offsets_ghz is None
-        else _grid("ef_refinement_offsets_ghz", ef_refinement_offsets_ghz, 0)
+        if ef_fine_offsets is None
+        else _grid("ef_fine_offsets", ef_fine_offsets, 5)
     )
     ef_label = exp.ctx.resolve_ef_label(target)
     ef_carrier = _positive("ef frequency", exp.targets[ef_label].frequency)
@@ -668,34 +713,35 @@ def calibrate_f0g1_reset(
         "ef Rabi amplitude conversion", exp.calc_control_amplitude(ef_label, 1.0)
     )
 
-    drive = f0g1_calibration
+    drive = f0g1_drive_calibration
     if drive is None:
         drive = calibrate_f0g1_drive(
             exp,
             target,
             f0g1_amplitude=f0g1_amplitude,
-            ge_rabi_frequency_ghz=ge_rabi_frequency_ghz,
-            reference_frequency_ghz=reference_frequency_ghz,
-            ramp_duration_ns=ramp_duration_ns,
-            wait_duration_ns=wait_duration_ns,
-            f0g1_coarse_offsets_ghz=f0g1_coarse_offsets_ghz,
-            f0g1_coarse_duration_ns=f0g1_coarse_duration_ns,
-            f0g1_fine_offsets_ghz=f0g1_fine_offsets_ghz,
+            target_ge_equivalent_rabi_frequency=target_ge_equivalent_rabi_frequency,
+            f0g1_coarse_center_frequency=f0g1_coarse_center_frequency,
+            ramp_duration=ramp_duration,
+            wait_duration=wait_duration,
+            f0g1_coarse_offsets=f0g1_coarse_offsets,
+            f0g1_coarse_duration=f0g1_coarse_duration,
+            f0g1_fine_offsets=f0g1_fine_offsets,
             f0g1_fine_target_population=f0g1_fine_target_population,
-            f0g1_fine_duration_bounds_ns=f0g1_fine_duration_bounds_ns,
             f0g1_decay_duration_factors=f0g1_decay_duration_factors,
-            calibration=calibration,
+            gef_calibration=gef_calibration,
             n_shots=n_shots,
-            calibration_n_shots=calibration_n_shots,
+            gef_calibration_n_shots=gef_calibration_n_shots,
             shot_interval=shot_interval,
             enable_tqdm=enable_tqdm,
             plot=plot,
         )
-        calibration = drive.calibration
+        gef_calibration = drive.calibration
     elif (drive.system_id, drive.target) != (system_id, target) or not drive.success:
         raise ValueError(
-            "f0g1_calibration must be successful and match the system and target."
+            "f0g1_drive_calibration must be successful and match the system and target."
         )
+    elif gef_calibration is None:
+        gef_calibration = drive.calibration
 
     data: dict[str, object] = {"target": target, "f0g1_calibration": drive}
     figures = dict(drive.figures)
@@ -706,9 +752,9 @@ def calibrate_f0g1_reset(
             target,
             ramp_duration_ns=drive.ramp_duration_ns,
             wait_duration_ns=drive.wait_duration_ns,
-            calibration=drive.calibration if calibration is None else calibration,
+            calibration=gef_calibration,
             n_shots=n_shots,
-            calibration_n_shots=calibration_n_shots,
+            calibration_n_shots=gef_calibration_n_shots,
             shot_interval=shot_interval,
             enable_tqdm=enable_tqdm,
             plot=plot,
@@ -748,7 +794,7 @@ def calibrate_f0g1_reset(
                 amplitudes,
                 coarse_offsets,
                 fine_offsets,
-                refinement_offsets,
+                refine_ef_frequency,
                 run.duration(coarse_factor * tau),
                 fine_duration,
             )

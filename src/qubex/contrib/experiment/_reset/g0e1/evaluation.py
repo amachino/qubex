@@ -8,6 +8,7 @@ from pathlib import Path
 from qxpulse import PulseArray, PulseChannel, PulseSchedule
 
 from qubex.contrib.experiment._reset.evaluation import (
+    _DEFAULT_FINAL_EVALUATION_SHOTS,
     _drive_durations,
     _evaluate_reset,
     _evaluation_calibration,
@@ -37,15 +38,15 @@ def evaluate_g0e1_reset(
     target: str,
     *,
     path: Path | str | None = None,
-    max_drive_duration_ns: float | None = None,
+    drive_duration: float | None = None,
     sweep_duration: bool = False,
-    calibration: Mapping[str, GefPopulationCalibration] | None = None,
-    n_shots: int = _DEFAULT_N_SHOTS,
-    calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
-    final_n_shots: int | None = None,
+    n_shots: int = _DEFAULT_FINAL_EVALUATION_SHOTS,
+    sweep_n_shots: int = _DEFAULT_N_SHOTS,
+    gef_calibration: Mapping[str, GefPopulationCalibration] | None = None,
+    gef_calibration_n_shots: int = _DEFAULT_CALIBRATION_N_SHOTS,
     final_n_bootstrap: int = 0,
     shot_interval: float | None = None,
-    measure_reference: bool = False,
+    measure_off_reference: bool = False,
     enable_tqdm: bool = True,
     plot: bool = True,
 ) -> Result:
@@ -61,33 +62,36 @@ def evaluate_g0e1_reset(
         Active qubit label.
     path : Path | str | None, optional
         Saved reset settings. Defaults to `.calibration/<system_id>/g0e1_reset.yaml`.
-    max_drive_duration_ns : float | None, optional
-        Drive duration to evaluate on the sampling grid. Defaults to the saved
-        drive duration. With a sweep, this is its endpoint.
-    sweep_duration : bool, optional
-        Also measure zero and intermediate drive durations. Defaults to false.
-    calibration : Mapping[str, GefPopulationCalibration] | None, optional
-        Reusable GEF calibration keyed by qubit. When omitted, calibrate once.
-        A reused calibration must include raw IQ shots when bootstrapping.
-    n_shots : int, optional
-        Shots per GEF configuration at zero and intermediate times.
-    calibration_n_shots : int, optional
+    drive_duration : float or None
+        Drive duration in ns, including both ramps. Defaults to the saved
+        drive duration. When sweeping, this is the endpoint.
+    sweep_duration : bool
+        Also measure zero and intermediate drive durations. Defaults to False.
+    n_shots : int
+        Shots per GEF configuration at the endpoint and optional off reference.
+        Defaults to 16384.
+    sweep_n_shots : int
+        Shots per GEF configuration at zero and intermediate sweep points.
+        Defaults to 4096.
+    gef_calibration : Mapping[str, GefPopulationCalibration] or None
+        Reusable GEF population estimation calibration keyed by qubit.
+        Defaults to None, which acquires a calibration. Reuse with bootstrapping
+        requires raw calibration IQ shots.
+    gef_calibration_n_shots : int
         Shots per GEF calibration configuration when acquiring a new calibration.
-    final_n_shots : int | None, optional
-        Shots per endpoint and optional reference configuration. Defaults to four
-        times `n_shots`.
-    final_n_bootstrap : int, optional
+        Defaults to 8192.
+    final_n_bootstrap : int
         Resamples for endpoint and optional reference confidence intervals.
         Defaults to zero.
-    shot_interval : float | None, optional
+    shot_interval : float or None
         Shot interval in ns. Defaults to the configured measurement interval.
-    measure_reference : bool, optional
-        Measure a reference with the endpoint timing and both the g0e1 drive and
-        the final GE inversion idle.
-    enable_tqdm : bool, optional
-        Whether to show GEF acquisition progress.
-    plot : bool, optional
-        Whether to show the final population heatmap and any requested sweep.
+    measure_off_reference : bool
+        Acquire a drive-off reference with the endpoint timing and both
+        the g0e1 drive and final GE inversion idle. Defaults to False.
+    enable_tqdm : bool
+        Show GEF acquisition progress. Defaults to True.
+    plot : bool
+        Show the final population heatmap and any requested sweep. Defaults to True.
 
     Returns
     -------
@@ -100,6 +104,8 @@ def evaluate_g0e1_reset(
         primary figure and includes a zero-duration measurement immediately
         after state preparation.
         `get_figure("final_populations")` returns the endpoint heatmap.
+        `data["measurement_options"]` records the acquisition settings.
+        Its `sweep_n_shots` is None when the duration sweep is omitted.
         When requested, `data["off_reference"]` contains the drive-off populations
         and their standard errors, ordered by prepared state and measured state.
         It also contains bootstrap results when `final_n_bootstrap` is positive.
@@ -113,21 +119,21 @@ def evaluate_g0e1_reset(
     """
     options = _resolve_evaluation_options(
         exp,
-        calibration=calibration,
+        gef_calibration=gef_calibration,
         n_shots=n_shots,
-        calibration_n_shots=calibration_n_shots,
-        final_n_shots=final_n_shots,
+        sweep_n_shots=sweep_n_shots,
+        gef_calibration_n_shots=gef_calibration_n_shots,
         final_n_bootstrap=final_n_bootstrap,
         shot_interval=shot_interval,
         sweep_duration=sweep_duration,
-        measure_reference=measure_reference,
+        measure_off_reference=measure_off_reference,
         enable_tqdm=enable_tqdm,
         plot=plot,
     )
     backend, ge, reset_label = _configured_reset_target(exp, target)
     ef_label = _validate_gef_carriers(exp, target)
     calibration = _evaluation_calibration(
-        target, calibration, options.final_n_bootstrap
+        target, gef_calibration, options.final_n_bootstrap
     )
 
     parameters = _load_reset_parameters(exp.config_loader.system_id, target, path)
@@ -135,9 +141,7 @@ def evaluate_g0e1_reset(
     period = measurement.sampling_period
     durations = _drive_durations(
         parameters.ramp_duration_ns,
-        parameters.drive_duration_ns
-        if max_drive_duration_ns is None
-        else max_drive_duration_ns,
+        parameters.drive_duration_ns if drive_duration is None else drive_duration,
         period,
         sweep_duration=options.sweep_duration,
     )

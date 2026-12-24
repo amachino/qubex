@@ -34,6 +34,7 @@ from qubex.experiment.models.result import Result
 from .waveforms import _append_reset, _grid_duration
 
 _STATES = ("g", "e", "f")
+_DEFAULT_FINAL_EVALUATION_SHOTS = 4 * _DEFAULT_N_SHOTS
 
 
 @dataclass(frozen=True)
@@ -41,12 +42,12 @@ class _EvaluationOptions:
     """Validated acquisition and display options for reset evaluation."""
 
     n_shots: int
-    calibration_n_shots: int | None
-    final_n_shots: int
+    sweep_n_shots: int
+    gef_calibration_n_shots: int | None
     final_n_bootstrap: int
     shot_interval: float
     sweep_duration: bool
-    measure_reference: bool
+    measure_off_reference: bool
     enable_tqdm: bool
     plot: bool
 
@@ -54,29 +55,31 @@ class _EvaluationOptions:
 def _resolve_evaluation_options(
     exp: Experiment,
     *,
-    calibration: Mapping[str, GefPopulationCalibration] | None,
+    gef_calibration: Mapping[str, GefPopulationCalibration] | None,
     n_shots: int,
-    calibration_n_shots: int,
-    final_n_shots: int | None,
+    sweep_n_shots: int,
+    gef_calibration_n_shots: int,
     final_n_bootstrap: int,
     shot_interval: float | None,
     sweep_duration: bool,
-    measure_reference: bool,
+    measure_off_reference: bool,
     enable_tqdm: bool,
     plot: bool,
 ) -> _EvaluationOptions:
     """Validate the common options before configuring aliases or measuring."""
-    n_shots = _resolve_shot_count(n_shots, name="n_shots", default=_DEFAULT_N_SHOTS)
-    final_n_shots = _resolve_shot_count(
-        final_n_shots, name="final_n_shots", default=4 * n_shots
+    n_shots = _resolve_shot_count(
+        n_shots, name="n_shots", default=_DEFAULT_FINAL_EVALUATION_SHOTS
+    )
+    sweep_n_shots = _resolve_shot_count(
+        sweep_n_shots, name="sweep_n_shots", default=_DEFAULT_N_SHOTS
     )
     calibration_shots = (
         _resolve_shot_count(
-            calibration_n_shots,
-            name="calibration_n_shots",
+            gef_calibration_n_shots,
+            name="gef_calibration_n_shots",
             default=_DEFAULT_CALIBRATION_N_SHOTS,
         )
-        if calibration is None
+        if gef_calibration is None
         else None
     )
     final_n_bootstrap = _validate_nonnegative_integer(
@@ -85,7 +88,7 @@ def _resolve_evaluation_options(
     interval = _resolve_shot_interval(exp, shot_interval)
     for name, value in (
         ("sweep_duration", sweep_duration),
-        ("measure_reference", measure_reference),
+        ("measure_off_reference", measure_off_reference),
         ("enable_tqdm", enable_tqdm),
         ("plot", plot),
     ):
@@ -93,12 +96,12 @@ def _resolve_evaluation_options(
             raise TypeError(f"{name} must be boolean.")
     return _EvaluationOptions(
         n_shots=n_shots,
-        calibration_n_shots=calibration_shots,
-        final_n_shots=final_n_shots,
+        sweep_n_shots=sweep_n_shots,
+        gef_calibration_n_shots=calibration_shots,
         final_n_bootstrap=final_n_bootstrap,
         shot_interval=interval,
         sweep_duration=sweep_duration,
-        measure_reference=measure_reference,
+        measure_off_reference=measure_off_reference,
         enable_tqdm=enable_tqdm,
         plot=plot,
     )
@@ -119,24 +122,22 @@ def _evaluation_calibration(
 
 
 def _drive_durations(
-    ramp: float, maximum: float, sampling_period: float, *, sweep_duration: bool
+    ramp: float, drive_duration: float, sampling_period: float, *, sweep_duration: bool
 ) -> NDArray[np.float64]:
     """Return the endpoint, preceded by zero and doubled drive lengths for a sweep."""
-    if isinstance(maximum, bool) or not isinstance(maximum, Real):
-        raise TypeError("max_drive_duration_ns must be a real number.")
+    if isinstance(drive_duration, bool) or not isinstance(drive_duration, Real):
+        raise TypeError("drive_duration must be a real number.")
     samples = 2 * round(
         _grid_duration("ramp_duration_ns", ramp, sampling_period) / sampling_period
     )
     last = round(
-        _grid_duration("max_drive_duration_ns", maximum, sampling_period)
+        _grid_duration("drive_duration", drive_duration, sampling_period)
         / sampling_period
     )
     if samples == 0:
         raise ValueError("ramp_duration_ns must span at least one sample.")
     if last < samples:
-        raise ValueError(
-            "max_drive_duration_ns must cover two ramp_duration_ns intervals."
-        )
+        raise ValueError("drive_duration must cover both ramps.")
 
     durations = []
     if sweep_duration:
@@ -280,7 +281,7 @@ def _evaluate_reset(
     prepared_states = tuple(preparations)
     last = len(durations) - 1
     endpoint = resets[-1]
-    reference = _blank_reference(endpoint) if options.measure_reference else None
+    reference = _blank_reference(endpoint) if options.measure_off_reference else None
     final_schedules: dict[str, PulseSchedule] = {}
     for state, prep in preparations.items():
         final_schedules[f"{state}/{last}"] = _append_reset(prep, endpoint)
@@ -301,8 +302,8 @@ def _evaluate_reset(
                 targets=[target],
                 sequences=sweep_schedules,
                 calibration=calibration,
-                calibration_n_shots=options.calibration_n_shots,
-                n_shots=options.n_shots,
+                calibration_n_shots=options.gef_calibration_n_shots,
+                n_shots=options.sweep_n_shots,
                 shot_interval=options.shot_interval,
                 n_bootstrap=0,
                 enable_tqdm=options.enable_tqdm,
@@ -319,10 +320,10 @@ def _evaluate_reset(
             targets=[target],
             sequences=final_schedules,
             calibration=calibration,
-            calibration_n_shots=options.calibration_n_shots
+            calibration_n_shots=options.gef_calibration_n_shots
             if calibration is None
             else None,
-            n_shots=options.final_n_shots,
+            n_shots=options.n_shots,
             shot_interval=options.shot_interval,
             n_bootstrap=options.final_n_bootstrap,
             enable_tqdm=options.enable_tqdm,
@@ -380,8 +381,8 @@ def _evaluate_reset(
         "reset_parameters": parameters,
         "measurement_options": {
             "n_shots": options.n_shots,
-            "calibration_n_shots": options.calibration_n_shots,
-            "final_n_shots": options.final_n_shots,
+            "sweep_n_shots": options.sweep_n_shots if options.sweep_duration else None,
+            "gef_calibration_n_shots": options.gef_calibration_n_shots,
             "final_n_bootstrap": options.final_n_bootstrap,
             "shot_interval_ns": options.shot_interval,
         },
@@ -397,7 +398,7 @@ def _evaluate_reset(
         data["final_bootstrap"] = {
             state: bootstrap[f"{state}/{last}"][target] for state in prepared_states
         }
-    if options.measure_reference:
+    if options.measure_off_reference:
         reference_fits = [fits[f"{state}/off"][target] for state in prepared_states]
         off_reference: dict[str, object] = {
             "populations": np.stack([fit.population for fit in reference_fits]),

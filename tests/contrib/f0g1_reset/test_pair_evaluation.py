@@ -108,6 +108,7 @@ def test_pair_evaluation_batches_end_aligned_preparations(session, tmp_path):
     assert options["targets"] == ["Q064", "Q065"]
     assert options["n_shots"] == 16384
     assert options["calibration_n_shots"] == 8192
+    assert result.data["measurement_options"]["gef_calibration_n_shots"] == 8192
     assert options["n_bootstrap"] == 0
     assert options["calibration"] is None
     assert session.exp.reset_policy == "required"
@@ -140,13 +141,14 @@ def test_pair_evaluation_plots_separate_populations_with_combined_color(session)
         session.exp,
         "Q064",
         "Q065",
-        calibration=session.calibration,
+        gef_calibration=session.calibration,
         n_shots=32,
         shot_interval=1000,
     )
 
     options = session.acquire.call_args.kwargs
     assert options["calibration"] == session.calibration
+    assert result.data["measurement_options"]["gef_calibration_n_shots"] is None
     assert options["n_shots"] == 32
     assert options["shot_interval"] == 1000
     assert result.data["control_state_order"] == ("g", "e", "f")

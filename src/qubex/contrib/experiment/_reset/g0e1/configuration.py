@@ -65,8 +65,8 @@ def configure_g0e1_reset(
     exp: Experiment,
     targets: str | Collection[str],
     *,
-    frequencies_ghz: Mapping[str, float] | None = None,
-    sweep_half_width_ghz: float | None = None,
+    placement_center_frequencies: Mapping[str, float] | None = None,
+    sweep_half_width: float | None = None,
     exclude: str | Collection[str] | None = None,
     confirm: bool = True,
 ) -> dict[str, G0E1PortConfiguration] | None:
@@ -87,12 +87,13 @@ def configure_g0e1_reset(
         fit within the safe AWG band. On a three-channel port EF can move to
         channel 1. The last channel carries g0e1. CR can share any channel
         other than channel 0 when it fits along with the assigned tones.
-    frequencies_ghz : Mapping[str, float] or None, optional
-        Absolute RF center overrides for placement. Other targets use the
-        estimate from the configured GE and resonator frequencies.
-    sweep_half_width_ghz : float or None, optional
-        Reserve this width on each side of the g0e1 center. When omitted,
-        reserve a fixed range of −80 to +20 MHz relative to the g0e1 center.
+    placement_center_frequencies : Mapping[str, float] or None, optional
+        Absolute RF center overrides in GHz for channel placement, keyed by
+        qubit. By default, use the estimate from the configured GE and
+        resonator frequencies.
+    sweep_half_width : float or None, optional
+        Reserve this width in GHz on each side of the placement center.
+        Defaults to None, which reserves −80 to +20 MHz relative to it.
     exclude : str or Collection[str] or None, optional
         Exclusions as in `Experiment.configure()`. Defaults to the current
         experiment-system exclusions.
@@ -133,14 +134,14 @@ def configure_g0e1_reset(
     unknown = set(labels) - set(exp.qubit_labels)
     if unknown:
         raise ValueError(f"Inactive g0e1 target(s): {', '.join(sorted(unknown))}.")
-    if sweep_half_width_ghz is None:
+    if sweep_half_width is None:
         low_offset, high_offset = _DEFAULT_SWEEP_OFFSETS_GHZ
     else:
-        if not math.isfinite(sweep_half_width_ghz) or sweep_half_width_ghz < 0:
-            raise ValueError("sweep_half_width_ghz must be finite and nonnegative.")
-        low_offset, high_offset = -sweep_half_width_ghz, sweep_half_width_ghz
+        if not math.isfinite(sweep_half_width) or sweep_half_width < 0:
+            raise ValueError("sweep_half_width must be finite and nonnegative.")
+        low_offset, high_offset = -sweep_half_width, sweep_half_width
     sweep_offsets_hz = (low_offset * 1e9, high_offset * 1e9)
-    overrides = dict(frequencies_ghz or {})
+    overrides = dict(placement_center_frequencies or {})
     if set(overrides) - set(labels):
         raise ValueError("g0e1 frequency overrides must refer to selected targets.")
     current = exp.experiment_system

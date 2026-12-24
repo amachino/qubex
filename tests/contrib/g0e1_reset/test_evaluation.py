@@ -71,10 +71,11 @@ def test_evaluation_measures_two_preparations_and_f_population(
         "Q00",
         path=save_reset_settings("Q00"),
         sweep_duration=True,
-        n_shots=32,
-        calibration_n_shots=32,
+        n_shots=128,
+        sweep_n_shots=32,
+        gef_calibration_n_shots=32,
         final_n_bootstrap=4,
-        measure_reference=True,
+        measure_off_reference=True,
         enable_tqdm=False,
         plot=plot,
     )
@@ -162,7 +163,7 @@ def test_duration_override_cannot_mask_an_invalid_saved_drive(
     exp = evaluation_session
     path = save_reset_settings("Q00", drive_duration_ns=4, ramp_duration_ns=4)
     with pytest.raises(ValueError, match="drive_duration_ns"):
-        evaluate_g0e1_reset(exp, "Q00", path=path, max_drive_duration_ns=20, plot=False)
+        evaluate_g0e1_reset(exp, "Q00", path=path, drive_duration=20, plot=False)
     exp.register_custom_target.assert_not_called()
 
 
