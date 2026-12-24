@@ -2403,6 +2403,7 @@ class CharacterizationService:
         float
             The electrical delay in ns.
         """
+        self.measurement_service.reject_required_reset("Electrical delay measurement")
         if shots is None:
             shots = DEFAULT_SHOTS
         if interval is None:
@@ -2523,6 +2524,7 @@ class CharacterizationService:
         electrical_delay
             Electrical delay used for phase correction.
         """
+        self.measurement_service.reject_required_reset("Resonator frequency scanning")
         if shots is None:
             shots = DEFAULT_SHOTS
         if plot is None:
@@ -3027,6 +3029,14 @@ class CharacterizationService:
         qubit_state
             Prepared qubit state during measurement.
         """
+        if electrical_delay is None:
+            self.measurement_service.reject_required_reset(
+                "Automatic electrical delay measurement for reflection coefficients",
+                hint=(
+                    'Measure the delay under exp.use_reset("off"), '
+                    "then pass electrical_delay=<measured delay>."
+                ),
+            )
         if qubit_state is None:
             qubit_state = "0"
         if shots is None:
@@ -3164,6 +3174,7 @@ class CharacterizationService:
             Whether control and readout pulses start together. False starts
             readout after the control pulse ends. None defaults to True.
         """
+        self.measurement_service.reject_required_reset("Qubit frequency scanning")
         if simultaneous_drive is None:
             simultaneous_drive = True
         if plot is None:

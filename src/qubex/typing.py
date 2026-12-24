@@ -21,6 +21,7 @@ ParametricWaveformDict: TypeAlias = Callable[..., TargetMap["Waveform"]]
 ParametricPulseSchedule: TypeAlias = Callable[..., "PulseSchedule"]
 
 MeasurementMode: TypeAlias = Literal["single", "avg"]
+ResetPolicy: TypeAlias = Literal["off", "auto", "required"]
 ConfigurationMode: TypeAlias = Literal["ge-ef-cr", "ge-cr-cr", "ge-ef-fh"]
 
 TimeLike: TypeAlias = float | int | Time | Value

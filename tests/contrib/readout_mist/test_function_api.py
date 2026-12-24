@@ -229,6 +229,7 @@ def test_workflow_preserves_acquisition_and_result_contracts(
         target="Q0",
         repetition_counts=(0, 1, 2, 4, 8),
         readout_cycle=cycle,
+        shot_interval=0,
         acquisition_order=acquisition_order,  # type: ignore[arg-type]
         acquisition_seed=acquisition_seed,
         measure_reference=measure_reference,
@@ -237,6 +238,7 @@ def test_workflow_preserves_acquisition_and_result_contracts(
     )
 
     assert len(calls) == 1
+    assert calls[0]["shot_interval"] == 0
     assert calls[0]["calibration_n_shots"] == 8192
     assert calls[0]["capture_index"] == -1
     assert "calibration" not in calls[0]

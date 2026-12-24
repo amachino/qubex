@@ -63,6 +63,7 @@ from qubex.typing import (
     MeasurementMode,
     ParametricPulseSchedule,
     ParametricWaveformDict,
+    ResetPolicy,
     TargetMap,
     TimeLike,
 )
@@ -1430,6 +1431,78 @@ class Experiment:
             plot=plot,
         )
 
+    def register_reset_schedule(
+        self, targets: str | Sequence[str], schedule: PulseSchedule
+    ) -> None:
+        """
+        Register a verified reset block for a set of qubits in this session.
+
+        Parameters
+        ----------
+        targets : str or Sequence[str]
+            Active qubit label or distinct labels for which the reset was verified.
+            Label order does not affect registration or selection.
+        schedule : PulseSchedule
+            Reset drive and any post-drive wait on configured generator targets.
+            All waveforms must use the backend sampling period and have finite
+            I/Q samples. At least one drive must have nonzero samples. Each
+            drive inherits its configured carrier unless set in the schedule.
+            All explicit carriers must be finite.
+            Register with an explicit carrier for a drive under a temporary override.
+
+        Notes
+        -----
+        Register after configuring the session. A valid registration replaces
+        any previous block for the same qubit set. Reconfiguration, reload,
+        and disconnection clear all registrations.
+
+        A channel driven by both the reset and the experiment must use the
+        same carrier throughout the shot. The experiment uses the configured
+        carrier unless its schedule or a frequency override specifies one.
+        """
+        self.measurement_service.register_reset_schedule(targets, schedule)
+
+    def unregister_reset_schedule(self, targets: str | Sequence[str]) -> None:
+        """
+        Remove the reset registered for an exact qubit set, if present.
+
+        Parameters
+        ----------
+        targets : str or Sequence[str]
+            Active qubit label or distinct labels in the registered set.
+        """
+        self.measurement_service.unregister_reset_schedule(targets)
+
+    @contextmanager
+    def use_reset(self, policy: ResetPolicy) -> Iterator[None]:
+        """
+        Set the shot reset policy within a block of experiment calls.
+
+        Parameters
+        ----------
+        policy : {"off", "auto", "required"}
+            Reset the registered shot qubits with `auto`, require full coverage
+            with `required`, or disable reset with `off`.
+
+        Notes
+        -----
+        The policy applies to `measure`, `execute`, and the async measurement
+        and sweep entry points, including experiment routines that use them.
+        Reset selection uses the qubits in each shot. An exact registration
+        takes precedence over parallel single-qubit resets. An explicit `reset`
+        argument on an async measurement takes precedence over this context.
+        Qubit and resonator frequency scans, electrical delay measurement, noise
+        measurement, and loopback capture run without reset under `off` or
+        `auto` and raise `ValueError` under `required`.
+
+        Examples
+        --------
+        >>> with exp.use_reset("required"):
+        ...     result = exp.t1_experiment("Q024")
+        """
+        with self.measurement_service.use_reset(policy):
+            yield
+
     async def run_measurement(
         self,
         schedule: PulseSchedule | MeasurementSchedule,
@@ -1449,6 +1522,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy | None = None,
     ) -> MeasurementResult:
         """
         Run one async measurement from a pulse or measurement schedule.
@@ -1456,7 +1530,8 @@ class Experiment:
         Parameters
         ----------
         schedule : PulseSchedule | MeasurementSchedule
-            Input schedule. If `MeasurementSchedule` is provided, it is used as-is.
+            Input schedule. Use the `off` reset policy with a prebuilt
+            `MeasurementSchedule`.
         n_shots : int | None, optional
             Number of shots.
         shot_interval : TimeLike | None, optional
@@ -1488,6 +1563,9 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
+        reset : {"off", "auto", "required"} | None, optional
+            Apply the shot reset policy described in `use_reset()` to a `PulseSchedule`.
+            `None` inherits `use_reset()` and defaults to `off` outside a scope.
 
         Returns
         -------
@@ -1500,6 +1578,7 @@ class Experiment:
         """
         return await self.measurement_service.run_measurement(
             schedule=schedule,
+            reset=reset,
             frequencies=frequencies,
             readout_amplitudes=readout_amplitudes,
             readout_duration=readout_duration,
@@ -1537,6 +1616,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy | None = None,
         plot: bool | None = None,
         enable_tqdm: bool | None = None,
     ) -> SweepMeasurementResult:
@@ -1580,6 +1660,8 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
+        reset : {"off", "auto", "required"} | None, optional
+            Shot reset policy as in `run_measurement`, applied at each sweep point.
         plot : bool | None, optional
             Whether to plot IQ trajectories over sweep points.
         enable_tqdm : bool | None, optional
@@ -1604,6 +1686,7 @@ class Experiment:
         """
         return await self.measurement_service.run_sweep_measurement(
             schedule=schedule,
+            reset=reset,
             sweep_values=sweep_values,
             n_shots=n_shots,
             shot_interval=shot_interval,
@@ -1645,6 +1728,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy | None = None,
         plot: bool | None = None,
         enable_tqdm: bool | None = None,
     ) -> NDSweepMeasurementResult:
@@ -1691,6 +1775,8 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
+        reset : {"off", "auto", "required"} | None, optional
+            Shot reset policy as in `run_measurement`, applied at each sweep point.
         plot : bool | None, optional
             Reserved plotting flag for ND sweeps.
         enable_tqdm : bool | None, optional
@@ -1714,6 +1800,7 @@ class Experiment:
         """
         return await self.measurement_service.run_ndsweep_measurement(
             schedule=schedule,
+            reset=reset,
             sweep_points=sweep_points,
             sweep_axes=sweep_axes,
             n_shots=n_shots,
@@ -4946,6 +5033,9 @@ class Experiment:
         frequency_width : float | None, optional
             Total width of the frequency sweep range in GHz. If None, uses 50
             MHz by default.
+        electrical_delay : float | None, optional
+            Electrical delay in ns. When using a required shot reset, measure
+            the delay with reset off and supply the result here.
         """
         return self.characterization_service.measure_reflection_coefficient(
             target=target,

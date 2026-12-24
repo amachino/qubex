@@ -166,7 +166,7 @@ data:
 
 | ファイル | scope | unit | 効果 | legacy source |
 | --- | --- | --- | --- | --- |
-| `frequency_margin.yaml` | target type | 周波数、通常 `GHz` | target deployment 時の周波数 margin を target type ごとに上書きします。key は `READ`, `CTRL_GE`, `CTRL_EF`, `CTRL_FH`, `CTRL_CR`, `PUMP` です。 | `params.yaml:<chip_id>.frequency_margin` |
+| `frequency_margin.yaml` | target type | 周波数、通常 `GHz` | target deployment 時の周波数 margin を target type ごとに上書きします。key は `READ`, `CTRL_GE`, `CTRL_EF`, `CTRL_FH`, `CTRL_2Q`, `CTRL_CR`, `CTRL_RESET`, `PUMP` です。QuEL-3 の `CTRL_RESET` の既定値はキャリア周波数の両側に 0.1 GHz です。 | `params.yaml:<chip_id>.frequency_margin` |
 | `control_amplitude.yaml` | qubit | 無次元 | 既定の control pulse amplitude。 | `params.yaml:<chip_id>.control_amplitude` |
 | `readout_amplitude.yaml` | qubit | 無次元 | 既定の readout pulse amplitude。 | `params.yaml:<chip_id>.readout_amplitude` |
 | `control_vatt.yaml` | qubit | 整数または `null` | 対応 backend の control-line VATT 設定。 | `params.yaml:<chip_id>.control_vatt` |

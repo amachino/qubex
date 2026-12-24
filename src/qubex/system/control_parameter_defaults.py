@@ -21,6 +21,7 @@ _SUPPORTED_TARGET_TYPES: Final[tuple[TargetType, ...]] = (
     TargetType.CTRL_FH,
     TargetType.CTRL_2Q,
     TargetType.CTRL_CR,
+    TargetType.CTRL_RESET,
     TargetType.PUMP,
 )
 

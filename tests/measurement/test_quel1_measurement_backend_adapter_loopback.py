@@ -690,7 +690,17 @@ def test_build_execution_request_resolves_read_in_port_id_for_resource_map() -> 
         schedule: MeasurementSchedule,
     ) -> tuple[dict[str, object], dict[str, object]]:
         _ = (self, schedule)
-        return {}, {"B0.READ0.IN": object(), "B0.MNTR0.IN": object()}
+        capture = SimpleNamespace(
+            prev_blank=0,
+            padding=0,
+            sub_sequences=[
+                SimpleNamespace(
+                    prev_blank=0,
+                    capture_slots=[SimpleNamespace(duration=32, post_blank=0)],
+                )
+            ],
+        )
+        return {}, {"B0.READ0.IN": capture, "B0.MNTR0.IN": capture}
 
     adapter._create_sampled_sequences = MethodType(  # noqa: SLF001
         _sampled_sequences,

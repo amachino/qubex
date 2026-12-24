@@ -8,9 +8,12 @@ from typing import Any, cast
 from unittest.mock import Mock, PropertyMock
 
 import numpy as np
+import plotly.graph_objects as go
 import pytest
 
+from qubex.experiment.models.result import Result
 from qubex.experiment.services.characterization_service import CharacterizationService
+from qubex.experiment.services.measurement_service import MeasurementService
 from qubex.system.system_manager import SystemManager
 
 
@@ -147,6 +150,93 @@ class _FakeContext:
             yield
 
 
+def _make_service(ctx: _FakeContext) -> CharacterizationService:
+    """Create real characterization and measurement services for the fake context."""
+    context = cast(Any, ctx)
+    pulse = cast(
+        Any,
+        SimpleNamespace(
+            readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
+        ),
+    )
+    measurement = MeasurementService(experiment_context=context, pulse_service=pulse)
+    return CharacterizationService(
+        experiment_context=context,
+        measurement_service=measurement,
+        calibration_service=cast(Any, None),
+        pulse_service=pulse,
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "options", "message"),
+    [
+        ("measure_electrical_delay", {"confirm": False}, "does not support shot reset"),
+        (
+            "scan_resonator_frequencies",
+            {"electrical_delay": 0},
+            "does not support shot reset",
+        ),
+        (
+            "resonator_spectroscopy",
+            {"electrical_delay": 0, "frequency_range": [1.0, 1.01]},
+            "does not support shot reset",
+        ),
+        (
+            "measure_reflection_coefficient",
+            {"center_frequency": 1.0},
+            "electrical_delay=",
+        ),
+    ],
+)
+def test_readout_diagnostics_reject_required_reset_before_planning(
+    method, options, message
+):
+    """Required reset rejects unsupported readout acquisitions before planning."""
+    ctx = _FakeContext()
+    ctx.system_manager.plan_frequency_sweep = Mock(
+        side_effect=AssertionError("Unexpected sweep plan")
+    )
+    service = _make_service(ctx)
+
+    with (
+        service.measurement_service.use_reset("required"),
+        pytest.raises(ValueError, match=message),
+    ):
+        getattr(service, method)("Q00", plot=False, **options)
+
+    ctx.system_manager.plan_frequency_sweep.assert_not_called()
+
+
+def test_reflection_with_supplied_delay_allows_required_reset(monkeypatch):
+    """An explicit electrical delay lets the reflection sweep use shot reset."""
+    service = _make_service(_FakeContext())
+    monkeypatch.setattr(
+        service.pulse, "get_pulse_for_state", lambda **_: object(), raising=False
+    )
+    acquire = Mock(
+        return_value=SimpleNamespace(data={"Q00": SimpleNamespace(kerneled=1j)})
+    )
+    monkeypatch.setattr(service.measurement_service, "measure", acquire)
+    monkeypatch.setattr(
+        "qubex.experiment.services.characterization_service.fitting.fit_reflection_coefficient",
+        lambda **_: Result(data={}, figure=go.Figure()),
+    )
+
+    with service.measurement_service.use_reset("required"):
+        result = service.measure_reflection_coefficient(
+            "Q00",
+            center_frequency=1.0,
+            df=0.01,
+            electrical_delay=0.0,
+            plot=False,
+            save_image=False,
+        )
+
+    assert acquire.call_count == len(result["frequency_range"])
+    assert acquire.call_count > 1
+
+
 @pytest.mark.parametrize(
     ("fine_error", "f_start", "expected_start"),
     [
@@ -176,17 +266,7 @@ def test_measure_electrical_delay_resolves_start_frequency(
         return SimpleNamespace(data={"Q00": SimpleNamespace(kerneled=signal)})
 
     ctx.measurement = SimpleNamespace(measure=measure)
-    service = CharacterizationService(
-        experiment_context=cast(Any, ctx),
-        measurement_service=cast(Any, None),
-        calibration_service=cast(Any, None),
-        pulse_service=cast(
-            Any,
-            SimpleNamespace(
-                readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
-            ),
-        ),
-    )
+    service = _make_service(ctx)
     kwargs: dict[str, Any] = dict(
         f_start=f_start, df=0.0001, n_samples=4, plot=False, confirm=False
     )
@@ -210,9 +290,8 @@ def test_electrical_delay_prepares_one_configuration_and_restores_frequency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Electrical delay prepares one configuration without resetting units between points."""
-    service = cast(Any, object.__new__(CharacterizationService))
     ctx = _FakeContext()
-    service.__dict__["_experiment_context"] = ctx
+    service = _make_service(ctx)
 
     def measure(
         waveforms,
@@ -240,11 +319,6 @@ def test_electrical_delay_prepares_one_configuration_and_restores_frequency(
         return SimpleNamespace(data={"Q00": SimpleNamespace(kerneled=signal)})
 
     ctx.measurement = SimpleNamespace(measure=measure)
-    service.__dict__["_calibration_service"] = SimpleNamespace()
-    service.__dict__["_pulse_service"] = SimpleNamespace(
-        readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
-    )
-
     tau = service.measure_electrical_delay(
         target="Q00",
         f_start=1.5,
@@ -267,9 +341,8 @@ def test_resonator_scan_prepares_each_segment_without_extra_resets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Resonator scans prepare each segment once and preserve progress and target state."""
-    service = cast(Any, object.__new__(CharacterizationService))
     ctx = _FakeContext()
-    service.__dict__["_experiment_context"] = ctx
+    service = _make_service(ctx)
 
     def _fake_measure(*_args, **_kwargs):
         assert "frequencies" not in _kwargs
@@ -277,11 +350,6 @@ def test_resonator_scan_prepares_each_segment_without_extra_resets(
         return SimpleNamespace(data={"Q00": SimpleNamespace(kerneled=signal)})
 
     ctx.measurement = SimpleNamespace(measure=_fake_measure)
-    service.__dict__["_calibration_service"] = SimpleNamespace()
-    service.__dict__["_pulse_service"] = SimpleNamespace(
-        readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
-    )
-
     monkeypatch.setattr(
         "qubex.experiment.services.characterization_service.viz.make_figure",
         lambda **_kwargs: _FakeFigure(),
@@ -330,9 +398,8 @@ def test_scan_resonator_frequencies_forwards_interval_to_electrical_delay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Given scan interval, internal electrical-delay measurement receives it."""
-    service = cast(Any, object.__new__(CharacterizationService))
     ctx = _FakeContext()
-    service.__dict__["_experiment_context"] = ctx
+    service = _make_service(ctx)
 
     electrical_delay_calls: list[dict[str, Any]] = []
 
@@ -355,11 +422,6 @@ def test_scan_resonator_frequencies_forwards_interval_to_electrical_delay(
         service,
     )
     ctx.measurement = SimpleNamespace(measure=_fake_measure)
-    service.__dict__["_calibration_service"] = SimpleNamespace()
-    service.__dict__["_pulse_service"] = SimpleNamespace(
-        readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
-    )
-
     monkeypatch.setattr(
         "qubex.experiment.services.characterization_service.viz.make_figure",
         lambda **_kwargs: _FakeFigure(),
@@ -427,17 +489,7 @@ def test_resonator_scan_corrects_phase_jump_at_configuration_boundary(monkeypatc
         )
 
     ctx.measurement = SimpleNamespace(measure=measure)
-    service = CharacterizationService(
-        experiment_context=cast(Any, ctx),
-        measurement_service=cast(Any, None),
-        calibration_service=cast(Any, None),
-        pulse_service=cast(
-            Any,
-            SimpleNamespace(
-                readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
-            ),
-        ),
-    )
+    service = _make_service(ctx)
     monkeypatch.setattr(
         "qubex.experiment.services.characterization_service.viz.make_figure",
         lambda **kwargs: _FakeFigure(),
@@ -555,17 +607,7 @@ def test_electrical_delay_updates_quel1_converter_carrier(
         )
 
     ctx.measurement = SimpleNamespace(measure=measure)
-    service = CharacterizationService(
-        experiment_context=cast(Any, ctx),
-        measurement_service=cast(Any, None),
-        calibration_service=cast(Any, None),
-        pulse_service=cast(
-            Any,
-            SimpleNamespace(
-                readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
-            ),
-        ),
-    )
+    service = _make_service(ctx)
     kwargs: dict[str, Any] = dict(
         f_start=5.01, df=0.0001, n_samples=4, plot=False, confirm=False
     )

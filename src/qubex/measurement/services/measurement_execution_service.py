@@ -152,6 +152,7 @@ class MeasurementExecutionService:
             measurement_defaults=getattr(
                 self.experiment_system, "measurement_defaults", None
             ),
+            sampling_period=self.sampling_period,
         )
 
     @property
@@ -842,8 +843,9 @@ class MeasurementExecutionService:
 
     def measure(
         self,
-        waveforms: Mapping[str, IQArray],
+        waveforms: Mapping[str, IQArray] | PulseSchedule,
         *,
+        shot_prefix: PulseSchedule | None = None,
         n_shots: int | None = None,
         shot_interval: float | None = None,
         shot_averaging: bool | None = None,
@@ -866,8 +868,10 @@ class MeasurementExecutionService:
 
         Parameters
         ----------
-        waveforms : Mapping[str, IQArray]
-            Control waveforms for each target.
+        waveforms : Mapping[str, IQArray] | PulseSchedule
+            Pulse schedule or control waveforms for each target.
+        shot_prefix : PulseSchedule | None, optional
+            Drive block to prepend to each shot before assembling readout.
 
         n_shots : int | None, optional
             Number of shots.
@@ -920,6 +924,7 @@ class MeasurementExecutionService:
 
         result = self.execute(
             schedule=waveforms,
+            shot_prefix=shot_prefix,
             n_shots=n_shots,
             shot_interval=shot_interval,
             shot_averaging=shot_averaging,
@@ -949,6 +954,7 @@ class MeasurementExecutionService:
         self,
         schedule: PulseSchedule | TargetMap[IQArray],
         *,
+        shot_prefix: PulseSchedule | None = None,
         n_shots: int | None = None,
         shot_interval: float | None = None,
         shot_averaging: bool | None = None,
@@ -974,6 +980,8 @@ class MeasurementExecutionService:
         ----------
         schedule : PulseSchedule | TargetMap[IQArray]
             Pulse schedule or control waveforms.
+        shot_prefix : PulseSchedule | None, optional
+            Drive block to prepend to each shot before assembling readout.
 
         n_shots : int | None, optional
             Number of shots.
@@ -1137,7 +1145,9 @@ class MeasurementExecutionService:
             plot = False
 
         if not isinstance(schedule, PulseSchedule):
-            schedule = PulseSchedule.from_waveforms(schedule)
+            schedule = PulseSchedule.from_waveforms(
+                schedule, sampling_period=self.sampling_period
+            )
 
         measurement_config = self.measurement_config_factory.create(
             n_shots=n_shots,
@@ -1149,6 +1159,7 @@ class MeasurementExecutionService:
 
         measurement_schedule = self.build_measurement_schedule(
             pulse_schedule=schedule,
+            shot_prefix=shot_prefix,
             frequencies=frequencies,
             readout_amplitudes=readout_amplitudes,
             readout_duration=readout_duration,
@@ -1304,6 +1315,7 @@ class MeasurementExecutionService:
         self,
         pulse_schedule: PulseSchedule,
         *,
+        shot_prefix: PulseSchedule | None = None,
         frequencies: dict[str, float] | None = None,
         readout_amplitudes: dict[str, float] | None = None,
         readout_duration: float | None = None,
@@ -1321,6 +1333,7 @@ class MeasurementExecutionService:
         """Build a `MeasurementSchedule` from a pulse schedule and options."""
         measurement_schedule = self.schedule_builder.build(
             schedule=pulse_schedule,
+            shot_prefix=shot_prefix,
             frequencies=frequencies,
             readout_amplitudes=readout_amplitudes,
             readout_duration=readout_duration,

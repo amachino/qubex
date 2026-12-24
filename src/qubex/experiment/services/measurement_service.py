@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import math
 import warnings
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from itertools import product
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
@@ -25,7 +27,9 @@ from qxpulse import (
     PulseSchedule,
     RampType,
     Waveform,
+    prepend_reset,
 )
+from qxpulse.pulse_schedule import parallel_reset_schedules
 from rich.console import Console
 from tqdm import tqdm
 
@@ -56,7 +60,10 @@ from qubex.experiment.experiment_constants import (
     HPI_DURATION,
     HPI_RAMPTIME,
 )
-from qubex.experiment.experiment_context import ExperimentContext
+from qubex.experiment.experiment_context import (
+    ExperimentContext,
+    RegisteredResetSchedule,
+)
 from qubex.experiment.models.experiment_result import (
     ExperimentResult,
     RabiData,
@@ -80,13 +87,14 @@ from qubex.measurement import (
     SweepValue,
 )
 from qubex.measurement.measurement_schedule_builder import CapturePlacement
-from qubex.system import TargetRegistry
+from qubex.system import Target, TargetRegistry
 from qubex.typing import (
     FrequencyLike,
     IQArray,
     MeasurementMode,
     ParametricPulseSchedule,
     ParametricWaveformDict,
+    ResetPolicy,
     TargetMap,
     TimeLike,
 )
@@ -97,6 +105,15 @@ logger = logging.getLogger(__name__)
 
 console = Console()
 T = TypeVar("T")
+_RESET_POLICIES: ContextVar[tuple[tuple[MeasurementService, ResetPolicy], ...]] = (
+    ContextVar("qubex_reset_policies", default=())
+)
+
+
+def _validate_reset_policy(reset: ResetPolicy) -> None:
+    """Validate the reset policy before starting a measurement."""
+    if reset not in ("off", "auto", "required"):
+        raise ValueError("reset must be 'off', 'auto', or 'required'.")
 
 
 def _run_async(
@@ -157,44 +174,218 @@ class MeasurementService:
             ]
         )
 
-    def _resolve_measurement_schedule(
+    def _normalize_reset_qubits(self, targets: str | Sequence[str]) -> frozenset[str]:
+        """Validate and normalize the labels of an exact reset registration."""
+        labels = (targets,) if isinstance(targets, str) else targets
+        qubits = frozenset(labels)
+        if not qubits or len(qubits) != len(labels):
+            raise ValueError("Reset targets must be a nonempty set of distinct qubits.")
+        unknown = qubits.difference(self.ctx.qubit_labels)
+        if unknown:
+            raise ValueError(f"Unknown reset qubits: {', '.join(sorted(unknown))}.")
+        return qubits
+
+    def _reset_channel_qubits(self, label: str, target: Target) -> tuple[str, ...]:
+        """Resolve every qubit associated with a reset or shot channel."""
+        if target.is_pump:
+            return ()
+        if target.is_2q:
+            return self.ctx.resolve_2q_qubits(label)
+        return (self.ctx.resolve_qubit_label(label),)
+
+    def _shot_qubits(
+        self, labels: Collection[str], targets: Mapping[str, Target]
+    ) -> frozenset[str]:
+        """Resolve the qubits participating in a shot with active reset."""
+        return frozenset(
+            qubit
+            for label in labels
+            for qubit in self._reset_channel_qubits(label, targets[label])
+        )
+
+    def register_reset_schedule(
+        self, targets: str | Sequence[str], schedule: PulseSchedule
+    ) -> None:
+        """Register a copy of a verified reset block for a qubit set."""
+        qubits = self._normalize_reset_qubits(targets)
+        if not schedule.is_valid():
+            raise ValueError("A reset schedule must have aligned pulse channels.")
+
+        system = self.ctx.experiment_system
+        configured_targets = self.ctx.targets
+        frequency_overrides = self.ctx.frequency_overrides
+        sampling_period = self.ctx.measurement.sampling_period
+        stored = schedule.copy()
+        reset_targets = {}
+        drive_ports = set()
+        for label, sequence in stored.get_sequences(copy=False).items():
+            channel_target = configured_targets.get(label)
+            if channel_target is None:
+                raise ValueError(f"Unknown reset channel {label!r}.")
+            if channel_target.is_read:
+                raise ValueError(f"Reset cannot drive readout channel {label!r}.")
+            if not qubits.issuperset(self._reset_channel_qubits(label, channel_target)):
+                raise ValueError(
+                    f"Reset channel {label!r} is outside the registered qubits "
+                    f"{', '.join(sorted(qubits))}."
+                )
+            reset_targets[label] = channel_target
+
+            has_drive = False
+            for waveform in sequence.get_flattened_waveforms():
+                if not waveform.length:
+                    continue
+                if waveform.sampling_period != sampling_period:
+                    raise ValueError(
+                        f"Reset channel {label!r} must use the backend sampling period "
+                        f"({sampling_period} ns)."
+                    )
+                samples = waveform.values
+                if not np.all(np.isfinite(samples)):
+                    raise ValueError(
+                        f"Reset channel {label!r} must have finite I/Q samples."
+                    )
+                has_drive |= bool(np.any(samples))
+            frequency = stored.get_frequency(label)
+            if has_drive and frequency is None:
+                if label in frequency_overrides:
+                    raise ValueError(
+                        f"Reset channel {label!r} cannot inherit a temporary frequency. "
+                        "Set its carrier on the schedule or register outside the frequency override."
+                    )
+                frequency = channel_target.frequency
+            if frequency is not None and not math.isfinite(frequency):
+                raise ValueError(f"Reset carrier for {label!r} must be finite.")
+            if has_drive:
+                stored.set_frequency(label, frequency)
+                port = channel_target.channel.port
+                drive_ports.add((port.box_id, port.number))
+
+        if not drive_ports:
+            raise ValueError("A reset schedule must contain a drive pulse.")
+        self.ctx.reset_schedules[qubits] = RegisteredResetSchedule(
+            system=system,
+            targets=reset_targets,
+            drive_ports=frozenset(drive_ports),
+            schedule=stored,
+        )
+
+    def unregister_reset_schedule(self, targets: str | Sequence[str]) -> None:
+        """Remove the reset for this exact qubit set, if registered."""
+        self.ctx.reset_schedules.pop(self._normalize_reset_qubits(targets), None)
+
+    @contextmanager
+    def use_reset(self, policy: ResetPolicy) -> Iterator[None]:
+        """Apply a reset policy in the current context for this Experiment."""
+        _validate_reset_policy(policy)
+        token = _RESET_POLICIES.set((*_RESET_POLICIES.get(), (self, policy)))
+        try:
+            yield
+        finally:
+            _RESET_POLICIES.reset(token)
+
+    def _resolve_reset_policy(self, reset: ResetPolicy | None = None) -> ResetPolicy:
+        """Resolve an explicit override or inherit the innermost Experiment scope."""
+        if reset is not None:
+            _validate_reset_policy(reset)
+            return reset
+        for service, policy in reversed(_RESET_POLICIES.get()):
+            if service is self:
+                return policy
+        return "off"
+
+    def reject_required_reset(
         self,
+        operation: str,
         *,
-        schedule: PulseSchedule | MeasurementSchedule,
-        frequencies: dict[str, float] | None,
-        readout_amplitudes: dict[str, float] | None,
-        readout_duration: float | None,
-        readout_pre_margin: float | None,
-        readout_post_margin: float | None,
-        readout_ramp_time: float | None,
-        readout_ramp_type: RampType | None,
-        readout_drag_coeff: float | None,
-        readout_amplification: bool | None,
-        final_measurement: bool,
-    ) -> MeasurementSchedule:
-        """Return measurement schedule, building only when pulse schedule is provided."""
-        if isinstance(schedule, MeasurementSchedule):
-            return schedule
-        readout_duration, readout_pre_margin, readout_post_margin = (
-            self._resolve_readout_timing_defaults(
-                readout_duration=readout_duration,
-                readout_pre_margin=readout_pre_margin,
-                readout_post_margin=readout_post_margin,
+        hint: str = 'Use exp.use_reset("off") or exp.use_reset("auto") to run without reset.',
+    ) -> None:
+        """Reject a required reset for an operation that cannot apply one."""
+        if self._resolve_reset_policy() == "required":
+            raise ValueError(f"{operation} does not support shot reset. {hint}")
+
+    def _resolve_shot_prefix(
+        self,
+        body: PulseSchedule | Mapping[str, object],
+        reset: ResetPolicy,
+    ) -> PulseSchedule | None:
+        """Select an exact reset or compose the applicable singleton resets."""
+        if reset == "off":
+            return None
+        labels = body.labels if isinstance(body, PulseSchedule) else body
+        targets = self.ctx.targets
+        qubits = self._shot_qubits(labels, targets)
+        if not qubits:
+            if reset == "required":
+                raise ValueError("Required shot reset needs at least one shot qubit.")
+            return None
+
+        exact = self._find_reset_registration(qubits, targets)
+        if exact is not None:
+            return exact.schedule
+
+        single_resets = {}
+        missing = []
+        for qubit in sorted(qubits):
+            registration = self._find_reset_registration(frozenset({qubit}), targets)
+            if registration is None:
+                missing.append(qubit)
+            else:
+                single_resets[qubit] = registration
+        if missing and reset == "required":
+            raise ValueError(
+                f"No reset schedule is registered for {', '.join(missing)}."
             )
+        if not single_resets:
+            return None
+        if len(single_resets) == 1:
+            return next(iter(single_resets.values())).schedule
+        return self._parallel_shot_prefix(single_resets)
+
+    def _find_reset_registration(
+        self, qubits: frozenset[str], targets: Mapping[str, Target]
+    ) -> RegisteredResetSchedule | None:
+        """Return the exact registration if its system and channels still match."""
+        registration = self.ctx.reset_schedules.get(qubits)
+        if registration is not None:
+            if registration.system is self.ctx.experiment_system and all(
+                targets.get(label) is channel_target
+                for label, channel_target in registration.targets.items()
+            ):
+                return registration
+            self.ctx.reset_schedules.pop(qubits, None)
+        return None
+
+    @staticmethod
+    def _parallel_shot_prefix(
+        resets: Mapping[str, RegisteredResetSchedule],
+    ) -> PulseSchedule:
+        """Combine the resets after checking that their physical outputs are disjoint."""
+        port_owners = {}
+        for qubit, registration in resets.items():
+            for port in registration.drive_ports:
+                previous = port_owners.setdefault(port, qubit)
+                if previous != qubit:
+                    raise ValueError(
+                        f"Parallel resets share output port {port!r} "
+                        f"between {previous!r} and {qubit!r}."
+                    )
+        return parallel_reset_schedules(
+            [registration.schedule for registration in resets.values()]
         )
-        return self.ctx.measurement.build_measurement_schedule(
-            pulse_schedule=schedule,
-            frequencies=frequencies,
-            readout_amplitudes=readout_amplitudes,
-            readout_duration=readout_duration,
-            readout_pre_margin=readout_pre_margin,
-            readout_post_margin=readout_post_margin,
-            readout_ramp_time=readout_ramp_time,
-            readout_ramp_type=readout_ramp_type,
-            readout_drag_coeff=readout_drag_coeff,
-            readout_amplification=readout_amplification,
-            final_measurement=final_measurement,
-        )
+
+    def _shot_frequency_overrides(
+        self, body: PulseSchedule, prefix: PulseSchedule | None
+    ) -> dict[str, float]:
+        """Return active temporary carriers for channels in the shot."""
+        labels = set(body.labels)
+        if prefix is not None:
+            labels.update(prefix.labels)
+        return {
+            label: frequency
+            for label, frequency in self.ctx.frequency_overrides.items()
+            if label in labels
+        }
 
     def _resolve_readout_timing_defaults(
         self,
@@ -211,6 +402,34 @@ class MeasurementService:
         if readout_post_margin is None:
             readout_post_margin = self.pulse.readout_post_margin
         return readout_duration, readout_pre_margin, readout_post_margin
+
+    def _prepare_shot_body(
+        self,
+        sequence: PulseSchedule | TargetMap[Waveform | IQArray],
+        initial_states: Mapping[str, str] | None = None,
+    ) -> PulseSchedule:
+        """Build a shot body with optional state preparation and carrier metadata."""
+        if isinstance(sequence, PulseSchedule):
+            body = sequence
+        else:
+            sampling_period = self.ctx.measurement.sampling_period
+            with PulseSchedule() as body:
+                for target, waveform in sequence.items():
+                    body.add(
+                        target,
+                        waveform
+                        if isinstance(waveform, Waveform)
+                        else Arbitrary(waveform, sampling_period=sampling_period),
+                    )
+        if not initial_states:
+            return body
+
+        with PulseSchedule() as preparation:
+            for target, state in initial_states.items():
+                if target not in self.ctx.qubit_labels:
+                    raise ValueError(f"Invalid init target: {target}")
+                preparation.add(target, self.pulse.get_pulse_for_state(target, state))
+        return prepend_reset(body, reset=preparation)
 
     @classmethod
     def resolve_deprecated_option(
@@ -267,7 +486,7 @@ class MeasurementService:
 
     def build_measurement_schedule(
         self,
-        pulse_schedule: PulseSchedule,
+        pulse_schedule: PulseSchedule | MeasurementSchedule,
         *,
         frequencies: dict[str, float] | None = None,
         readout_amplitudes: dict[str, float] | None = None,
@@ -282,8 +501,22 @@ class MeasurementService:
         capture_placement: CapturePlacement | None = None,
         capture_targets: list[str] | None = None,
         plot: bool | None = None,
+        reset: ResetPolicy | None = "off",
     ) -> MeasurementSchedule:
-        """Build a measurement schedule through the measurement facade."""
+        """Build a measurement schedule or use a prebuilt one with reset off."""
+        policy = self._resolve_reset_policy(reset)
+        if isinstance(pulse_schedule, MeasurementSchedule):
+            if policy != "off":
+                raise ValueError(
+                    "Shot reset requires a PulseSchedule, received a MeasurementSchedule."
+                )
+            return pulse_schedule
+        shot_prefix = self._resolve_shot_prefix(pulse_schedule, policy)
+        if policy != "off":
+            frequencies = {
+                **self._shot_frequency_overrides(pulse_schedule, shot_prefix),
+                **(frequencies or {}),
+            }
         readout_duration, readout_pre_margin, readout_post_margin = (
             self._resolve_readout_timing_defaults(
                 readout_duration=readout_duration,
@@ -293,6 +526,7 @@ class MeasurementService:
         )
         return self.ctx.measurement.build_measurement_schedule(
             pulse_schedule=pulse_schedule,
+            shot_prefix=shot_prefix,
             frequencies=frequencies,
             readout_amplitudes=readout_amplitudes,
             readout_duration=readout_duration,
@@ -327,8 +561,10 @@ class MeasurementService:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy | None = None,
     ) -> MeasurementResult:
         """Run one async measurement by delegating to the measurement layer."""
+        reset = self._resolve_reset_policy(reset)
         normalized_shot_interval = normalize_time_to_ns(shot_interval)
         normalized_frequencies = normalize_frequencies_to_ghz(frequencies)
         normalized_readout_duration = normalize_time_to_ns(readout_duration)
@@ -340,8 +576,8 @@ class MeasurementService:
             final_measurement = True
 
         with self.ctx.modified_frequencies(normalized_frequencies):
-            measurement_schedule = self._resolve_measurement_schedule(
-                schedule=schedule,
+            measurement_schedule = self.build_measurement_schedule(
+                schedule,
                 frequencies=normalized_frequencies,
                 readout_amplitudes=readout_amplitudes,
                 readout_duration=normalized_readout_duration,
@@ -352,6 +588,7 @@ class MeasurementService:
                 readout_drag_coeff=readout_drag_coeff,
                 readout_amplification=readout_amplification,
                 final_measurement=final_measurement,
+                reset=reset,
             )
             config = self.ctx.measurement.create_measurement_config(
                 n_shots=n_shots,
@@ -385,10 +622,12 @@ class MeasurementService:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy | None = None,
         plot: bool | None = None,
         enable_tqdm: bool | None = None,
     ) -> SweepMeasurementResult:
-        """Run async sweep measurement by delegating to the measurement layer."""
+        """Run a sweep through the measurement facade."""
+        reset = self._resolve_reset_policy(reset)
         if plot is None:
             plot = False
         if enable_tqdm is None:
@@ -441,8 +680,8 @@ class MeasurementService:
             )
 
         def wrapped_schedule(value: SweepValue) -> MeasurementSchedule:
-            return self._resolve_measurement_schedule(
-                schedule=schedule(value),
+            return self.build_measurement_schedule(
+                schedule(value),
                 frequencies=normalized_frequencies,
                 readout_amplitudes=readout_amplitudes,
                 readout_duration=normalized_readout_duration,
@@ -453,6 +692,7 @@ class MeasurementService:
                 readout_drag_coeff=readout_drag_coeff,
                 readout_amplification=readout_amplification,
                 final_measurement=final_measurement,
+                reset=reset,
             )
 
         try:
@@ -492,10 +732,12 @@ class MeasurementService:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy | None = None,
         plot: bool | None = None,
         enable_tqdm: bool | None = None,
     ) -> NDSweepMeasurementResult:
         """Run async N-dimensional sweep measurement by delegating to the measurement layer."""
+        reset = self._resolve_reset_policy(reset)
         _ = plot
         if enable_tqdm is None:
             enable_tqdm = False
@@ -524,8 +766,8 @@ class MeasurementService:
         )
 
         def wrapped_schedule(point: SweepPoint) -> MeasurementSchedule:
-            measurement_schedule = self._resolve_measurement_schedule(
-                schedule=schedule(point),
+            measurement_schedule = self.build_measurement_schedule(
+                schedule(point),
                 frequencies=normalized_frequencies,
                 readout_amplitudes=readout_amplitudes,
                 readout_duration=normalized_readout_duration,
@@ -536,6 +778,7 @@ class MeasurementService:
                 readout_drag_coeff=readout_drag_coeff,
                 readout_amplification=readout_amplification,
                 final_measurement=final_measurement,
+                reset=reset,
             )
             progress.update(1)
             return measurement_schedule
@@ -566,6 +809,7 @@ class MeasurementService:
         MeasureResult
             Legacy experiment-layer result for the measured targets.
         """
+        self.reject_required_reset("Noise measurement")
         if duration is None:
             duration = 10240
         if plot is None:
@@ -661,11 +905,10 @@ class MeasurementService:
         if plot is None:
             plot = False
 
+        policy = self._resolve_reset_policy()
+        shot_prefix = self._resolve_shot_prefix(schedule, policy)
         if reset_awg_and_capunits:
-            qubits = {
-                self.ctx.resolve_qubit_label(target) for target in schedule.labels
-            }
-            self.ctx.reset_awg_and_capunits(qubits=qubits)
+            self._reset_shot_awg_and_capunits(schedule.labels, shot_prefix)
 
         readout_duration, readout_pre_margin, readout_post_margin = (
             self._resolve_readout_timing_defaults(
@@ -675,6 +918,11 @@ class MeasurementService:
             )
         )
         with self.ctx.modified_frequencies(frequencies):
+            schedule_options = (
+                self._sync_schedule_options(schedule, shot_prefix)
+                if policy != "off"
+                else {}
+            )
             result = self.ctx.measurement.execute(
                 schedule=schedule,
                 n_shots=n_shots,
@@ -692,12 +940,33 @@ class MeasurementService:
                 readout_amplification=readout_amplification,
                 final_measurement=final_measurement,
                 plot=plot,
+                **schedule_options,
                 **deprecated_options,
             )
 
         if plot:
             result.plot()
         return result
+
+    def _sync_schedule_options(
+        self, body: PulseSchedule, prefix: PulseSchedule | None
+    ) -> dict[str, Any]:
+        """Pass temporary carriers with a pulse schedule to the measurement layer."""
+        return {
+            "shot_prefix": prefix,
+            "frequencies": self._shot_frequency_overrides(body, prefix),
+        }
+
+    def _reset_shot_awg_and_capunits(
+        self, labels: Collection[str], shot_prefix: PulseSchedule | None
+    ) -> None:
+        """Initialize all qubits involved when the shot has a reset prefix."""
+        qubits = (
+            self._shot_qubits(labels, self.ctx.targets)
+            if shot_prefix is not None
+            else {self.ctx.resolve_qubit_label(label) for label in labels}
+        )
+        self.ctx.reset_awg_and_capunits(qubits=qubits)
 
     def capture_loopback(
         self,
@@ -706,6 +975,7 @@ class MeasurementService:
         n_shots: int | None = None,
     ) -> MeasurementResult:
         """Capture full-span loopback data for the specified pulse schedule."""
+        self.reject_required_reset("Loopback capture")
         return self.ctx.measurement.capture_loopback(
             schedule=schedule,
             n_shots=n_shots,
@@ -782,59 +1052,31 @@ class MeasurementService:
         if plot is None:
             plot = False
 
-        waveforms: dict[str, NDArray[np.complex128]] = {}
+        if isinstance(sequence, PulseSchedule) and not sequence.is_valid():
+            raise ValueError("Invalid pulse schedule.")
+        if initial_states is not None:
+            sequence = self._prepare_shot_body(sequence, initial_states)
 
+        reset = self._resolve_reset_policy()
+        shot_prefix = self._resolve_shot_prefix(sequence, reset)
+        waveforms: PulseSchedule | dict[str, NDArray[np.complex128]]
         if isinstance(sequence, PulseSchedule):
-            if not sequence.is_valid():
-                raise ValueError("Invalid pulse schedule.")
-
-            if initial_states is not None:
-                labels = self.unique_in_order(
-                    [*sequence.labels, *initial_states.keys()]
-                )
-                with PulseSchedule(labels) as ps:
-                    for target, state in initial_states.items():
-                        if target in self.ctx.qubit_labels:
-                            ps.add(
-                                target, self.pulse.get_pulse_for_state(target, state)
-                            )
-                        else:
-                            raise ValueError(f"Invalid init target: {target}")
-                    ps.barrier()
-                    ps.call(sequence)
-                waveforms = ps.get_sampled_sequences()
-            else:
-                waveforms = sequence.get_sampled_sequences()
+            waveforms = sequence.get_sampled_sequences() if reset == "off" else sequence
+        elif shot_prefix is not None:
+            waveforms = self._prepare_shot_body(sequence)
         else:
-            if initial_states is not None:
-                labels = self.unique_in_order(
-                    [*sequence.keys(), *initial_states.keys()]
-                )
-                with PulseSchedule(labels) as ps:
-                    for target, state in initial_states.items():
-                        if target in self.ctx.qubit_labels:
-                            ps.add(
-                                target, self.pulse.get_pulse_for_state(target, state)
-                            )
-                        else:
-                            raise ValueError(f"Invalid init target: {target}")
-                    ps.barrier()
-                    for target, waveform in sequence.items():
-                        if isinstance(waveform, Waveform):
-                            ps.add(target, waveform)
-                        else:
-                            ps.add(target, Arbitrary(waveform))
-                waveforms = ps.get_sampled_sequences()
-            else:
-                for target, waveform in sequence.items():
-                    if isinstance(waveform, Waveform):
-                        waveforms[target] = waveform.values
-                    else:
-                        waveforms[target] = np.array(waveform, dtype=np.complex128)
+            waveforms = {
+                target: waveform.values
+                if isinstance(waveform, Waveform)
+                else np.array(waveform, dtype=np.complex128)
+                for target, waveform in sequence.items()
+            }
 
         if reset_awg_and_capunits:
-            qubits = {self.ctx.resolve_qubit_label(target) for target in waveforms}
-            self.ctx.reset_awg_and_capunits(qubits=qubits)
+            measured_labels = (
+                waveforms.labels if isinstance(waveforms, PulseSchedule) else waveforms
+            )
+            self._reset_shot_awg_and_capunits(measured_labels, shot_prefix)
 
         readout_duration, readout_pre_margin, readout_post_margin = (
             self._resolve_readout_timing_defaults(
@@ -844,6 +1086,11 @@ class MeasurementService:
             )
         )
         with self.ctx.modified_frequencies(frequencies):
+            schedule_options = (
+                self._sync_schedule_options(waveforms, shot_prefix)
+                if isinstance(waveforms, PulseSchedule)
+                else {}
+            )
             result = self.ctx.measurement.measure(
                 waveforms=waveforms,
                 n_shots=n_shots,
@@ -859,6 +1106,7 @@ class MeasurementService:
                 readout_drag_coeff=readout_drag_coeff,
                 readout_ramp_type=readout_ramp_type,
                 readout_amplification=readout_amplification,
+                **schedule_options,
                 **deprecated_options,
             )
         if plot:
@@ -1113,34 +1361,44 @@ class MeasurementService:
             raise ValueError("Invalid Rabi level.")
 
         is_batch_execution = sweep_execution == "batch"
-        if is_batch_execution:
-            ordered_qubits = self._resolve_sweep_parameter_qubits(
-                sequence=sequence,
-                sweep_value=sweep_range[0],
-            )
-        elif callable(sequence):
-            initial_sequence = sequence(sweep_range[0])
-            if isinstance(initial_sequence, PulseSchedule):
-                sequences = [
-                    sequence(param)
-                    .repeated(repetitions)  # type: ignore
-                    .get_sampled_sequences()
-                    for param in sweep_range
-                ]
-                ordered_qubits = self.ctx.ordered_qubit_labels(initial_sequence.labels)
-            elif isinstance(initial_sequence, dict):
-                sequences = [
-                    {
-                        target: waveform.repeated(repetitions).values
-                        for target, waveform in sequence(param).items()  # type: ignore
-                    }
-                    for param in sweep_range
-                ]
-                ordered_qubits = self.ctx.ordered_qubit_labels(list(initial_sequence))
-            else:
-                raise TypeError("Invalid sequence.")
+        use_reset = self._resolve_reset_policy() != "off"
+        if not callable(sequence):
+            raise TypeError("Invalid sequence.")
+        initial_sequence = sequence(sweep_range[0])
+        if isinstance(initial_sequence, PulseSchedule):
+            initial_labels = initial_sequence.labels
+        elif isinstance(initial_sequence, dict):
+            initial_labels = list(initial_sequence)
         else:
             raise TypeError("Invalid sequence.")
+        ordered_qubits = self.ctx.ordered_qubit_labels(initial_labels)
+
+        sequences: list[PulseSchedule | TargetMap[Waveform] | TargetMap[IQArray]] = []
+        if not is_batch_execution:
+            if isinstance(initial_sequence, PulseSchedule):
+                for param in sweep_range:
+                    repeated = cast(ParametricPulseSchedule, sequence)(param).repeated(
+                        repetitions
+                    )
+                    sequences.append(
+                        repeated if use_reset else repeated.get_sampled_sequences()
+                    )
+            else:
+                for param in sweep_range:
+                    repeated_waveforms = {
+                        target: waveform.repeated(repetitions)
+                        for target, waveform in cast(ParametricWaveformDict, sequence)(
+                            param
+                        ).items()
+                    }
+                    sequences.append(
+                        repeated_waveforms
+                        if use_reset
+                        else {
+                            target: waveform.values
+                            for target, waveform in repeated_waveforms.items()
+                        }
+                    )
 
         signals: dict[str, list[object]] = {qubit: [] for qubit in ordered_qubits}
         plotter = IQPlotter(
@@ -1151,8 +1409,14 @@ class MeasurementService:
             }
         )
 
-        # initialize awgs and capture units
-        self.ctx.reset_awg_and_capunits(qubits=set(ordered_qubits))
+        hardware_qubits = set(ordered_qubits)
+        if use_reset:
+            hardware_qubits.update(
+                self._shot_qubits(
+                    [*initial_labels, *(initial_states or {})], self.ctx.targets
+                )
+            )
+        self.ctx.reset_awg_and_capunits(qubits=hardware_qubits)
 
         if is_batch_execution:
             self._run_sweep_parameter_batch(
@@ -1169,7 +1433,6 @@ class MeasurementService:
                 readout_post_margin=readout_post_margin,
                 enable_tqdm=enable_tqdm,
                 deprecated_options=deprecated_options,
-                ordered_qubits=ordered_qubits,
                 signals=signals,
             )
             if plot:
@@ -1200,13 +1463,8 @@ class MeasurementService:
                         reset_awg_and_capunits=False,
                         **deprecated_options,
                     )
-                    for target in ordered_qubits:
-                        if target in result.data:
-                            signals[target].append(result.data[target].kerneled)
                     for target, data in result.data.items():
-                        if target in signals:
-                            continue
-                        signals[target] = [data.kerneled]
+                        signals.setdefault(target, []).append(data.kerneled)
                     if plot:
                         plotter.update(
                             {
@@ -1277,20 +1535,6 @@ class MeasurementService:
             raise ValueError(f"`{option_name}` must be 'sequential' or 'batch'.")
         return cast(Literal["sequential", "batch"], sweep_execution)
 
-    def _resolve_sweep_parameter_qubits(
-        self,
-        *,
-        sequence: ParametricPulseSchedule | ParametricWaveformDict,
-        sweep_value: SweepValue,
-    ) -> list[str]:
-        """Return ordered qubit labels touched by one sweep sequence."""
-        initial_sequence = sequence(sweep_value)
-        if isinstance(initial_sequence, PulseSchedule):
-            return self.ctx.ordered_qubit_labels(initial_sequence.labels)
-        if isinstance(initial_sequence, dict):
-            return self.ctx.ordered_qubit_labels(list(initial_sequence))
-        raise TypeError("Invalid sequence.")
-
     def _run_sweep_parameter_batch(
         self,
         *,
@@ -1307,7 +1551,6 @@ class MeasurementService:
         readout_post_margin: float | None,
         enable_tqdm: bool,
         deprecated_options: dict[str, Any],
-        ordered_qubits: list[str],
         signals: dict[str, list[object]],
     ) -> None:
         """Run sweep-parameter execution through the async sweep measurement path."""
@@ -1372,22 +1615,7 @@ class MeasurementService:
             else:
                 raise TypeError("Invalid sequence.")
 
-            if initial_states is None:
-                return schedule
-
-            labels = self.unique_in_order([*schedule.labels, *initial_states.keys()])
-            with PulseSchedule(labels) as prepared:
-                for target, state in initial_states.items():
-                    if target in self.ctx.qubit_labels:
-                        prepared.add(
-                            target,
-                            self.pulse.get_pulse_for_state(target, state),
-                        )
-                    else:
-                        raise ValueError(f"Invalid init target: {target}")
-                prepared.barrier()
-                prepared.call(schedule)
-            return prepared
+            return self._prepare_shot_body(schedule, initial_states)
 
         sweep_result = _run_async(
             lambda: self.run_sweep_measurement(
@@ -1413,13 +1641,8 @@ class MeasurementService:
 
         for point_result in sweep_result.results:
             result = MeasurementResultConverter.to_measure_result(point_result)
-            for target in ordered_qubits:
-                if target in result.data:
-                    signals[target].append(result.data[target].kerneled)
             for target, data in result.data.items():
-                if target in signals:
-                    continue
-                signals[target] = [data.kerneled]
+                signals.setdefault(target, []).append(data.kerneled)
 
     def _get_sweep_rabi_params(
         self,
@@ -2420,21 +2643,26 @@ class MeasurementService:
         )
         n_shots = normalized_options["n_shots"]
 
+        acquisition_options: dict[str, Any] = {
+            "shot_interval": shot_interval,
+            "readout_amplitudes": readout_amplitudes,
+            "readout_duration": readout_duration,
+            "readout_pre_margin": readout_pre_margin,
+            "readout_post_margin": readout_post_margin,
+            "readout_amplification": readout_amplification,
+        }
         # Refresh |g> reference phases before training so GMM phase alignment
         # and stored state_params use a drift-updated baseline.
-        self.obtain_reference_points(targets, **deprecated_options)
+        self.obtain_reference_points(
+            targets, **acquisition_options, **deprecated_options
+        )
 
         results = self.measure_state_distribution(
             targets=targets,
             n_states=n_states,
             n_shots=n_shots,
-            shot_interval=shot_interval,
-            readout_pre_margin=readout_pre_margin,
-            readout_post_margin=readout_post_margin,
-            readout_duration=readout_duration,
-            readout_amplitudes=readout_amplitudes,
-            readout_amplification=readout_amplification,
             plot=False,
+            **acquisition_options,
             **deprecated_options,
         )
 

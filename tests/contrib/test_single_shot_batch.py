@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 from qubex.contrib.experiment._single_shot_batch import measure_single_shot_batch
+from qubex.measurement import MeasurementSchedule
+from qubex.measurement.models.capture_schedule import Capture, CaptureSchedule
 from qubex.pulse import Blank, PulseSchedule
 
 
@@ -151,6 +153,51 @@ def test_batch_can_select_the_last_capture() -> None:
     )
 
     np.testing.assert_array_equal(result[0]["Q0"], diagnostic_iq)
+
+
+def test_batch_keeps_the_final_window_for_each_capture_channel() -> None:
+    """A shared capture remains selected only on channels where it is last."""
+    body = PulseSchedule(["Q00"])
+    measurement = MeasurementSchedule(
+        pulse_schedule=body,
+        capture_schedule=CaptureSchedule(
+            captures=[
+                Capture(channels=["RQ00", "RQ01"], start_time=2, duration=2),
+                Capture(channels=["RQ00"], start_time=6, duration=2),
+            ]
+        ),
+    )
+
+    def build(schedule, *, final_measurement, reset):
+        assert schedule is not body
+        assert final_measurement is True
+        assert reset is None
+        return measurement
+
+    async def sweep(schedule, *, reset, **options):
+        assert reset == "off"
+        selected = schedule(0)
+        assert selected.pulse_schedule is body
+        assert {
+            label: [window.start_time for window in windows]
+            for label, windows in selected.capture_schedule.channels.items()
+        } == {"RQ00": [6], "RQ01": [2]}
+        return SimpleNamespace(
+            results=[SimpleNamespace(data={"Q00": [SimpleNamespace(data=np.ones(2))]})]
+        )
+
+    exp = SimpleNamespace(
+        backend_controller=object(),
+        measurement_service=SimpleNamespace(
+            build_measurement_schedule=build, run_sweep_measurement=sweep
+        ),
+    )
+    [result] = measure_single_shot_batch(
+        cast(Any, exp), [body], n_shots=2, shot_interval=0, final_capture_only=True
+    )
+
+    np.testing.assert_array_equal(result["Q00"], np.ones(2))
+    assert len(measurement.capture_schedule.channels["RQ00"]) == 2
 
 
 def test_batch_rejects_an_out_of_range_capture_index() -> None:

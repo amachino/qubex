@@ -1748,12 +1748,18 @@ def test_load_requires_address_for_non_quel3_box(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("readout_margin", "expected_margin"), [(None, 0.15), (0.2, 0.2)]
+    ("frequency_margins", "readout_margin", "reset_margin"),
+    [
+        ({}, 0.15, 0.1),
+        ({"READ": 0.2, "CTRL_FH": 0.3}, 0.2, 0.1),
+        ({"CTRL_RESET": 0.25}, 0.15, 0.25),
+    ],
 )
 def test_load_resolves_quel3_control_parameters_with_quel3_defaults(
     tmp_path: Path,
-    readout_margin: float | None,
-    expected_margin: float,
+    frequency_margins: dict[str, float],
+    readout_margin: float,
+    reset_margin: float,
 ) -> None:
     """Given quel3 backend, when loading control parameters, then quel3 defaults are materialized."""
     config_dir, params_dir, chip_id = _make_minimal_files(tmp_path)
@@ -1761,7 +1767,7 @@ def test_load_resolves_quel3_control_parameters_with_quel3_defaults(
         params_dir / "frequency_margin.yaml",
         {
             "meta": {"unit": "GHz"},
-            "data": {} if readout_margin is None else {"READ": readout_margin},
+            "data": frequency_margins,
         },
     )
 
@@ -1795,10 +1801,13 @@ def test_load_resolves_quel3_control_parameters_with_quel3_defaults(
         DEFAULT_QUEL3_READOUT_AMPLITUDE
     )
     assert control_parameters.get_frequency_margin("READ") == pytest.approx(
-        expected_margin, rel=0, abs=1e-12
+        readout_margin, rel=0, abs=1e-12
     )
     assert control_parameters.get_frequency_margin("CTRL_GE") == pytest.approx(
         0.5, rel=0, abs=1e-12
+    )
+    assert control_parameters.frequency_margin["CTRL_RESET"] == pytest.approx(
+        reset_margin
     )
     assert control_parameters.control_vatt["Q0"] is None
     assert control_parameters.readout_vatt[0] is None

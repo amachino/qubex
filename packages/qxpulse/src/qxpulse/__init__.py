@@ -18,7 +18,7 @@ from .library import (
 from .phase_shift import PhaseShift, VirtualZ
 from .pulse import Arbitrary, Pulse
 from .pulse_array import PulseArray
-from .pulse_schedule import PulseChannel, PulseSchedule
+from .pulse_schedule import PulseChannel, PulseSchedule, prepend_reset
 from .waveform import Waveform
 
 __all__ = [
@@ -43,6 +43,7 @@ __all__ = [
     "Sintegral",
     "VirtualZ",
     "Waveform",
+    "prepend_reset",
 ]
 
 

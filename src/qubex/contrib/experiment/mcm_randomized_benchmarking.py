@@ -245,13 +245,16 @@ def _validate_positive_integer(value: object, *, name: str) -> int:
     return resolved
 
 
-def _validate_positive_real(value: object, *, name: str) -> float:
-    """Return a positive finite scalar real after rejecting booleans."""
+def _validate_positive_real(
+    value: object, *, name: str, allow_zero: bool = False
+) -> float:
+    """Validate a finite real value, allowing zero when requested."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
         raise TypeError(f"`{name}` must be a real number.")
     resolved = float(value)
-    if not np.isfinite(resolved) or resolved <= 0:
-        raise ValueError(f"`{name}` must be positive and finite.")
+    if not np.isfinite(resolved) or resolved < 0 or (resolved == 0 and not allow_zero):
+        bound = "nonnegative" if allow_zero else "positive"
+        raise ValueError(f"`{name}` must be {bound} and finite.")
     return resolved
 
 
@@ -2090,8 +2093,8 @@ def mcm_randomized_benchmarking(
     n_shots : int | None
         Number of shots per schedule. Defaults to the experiment default.
     shot_interval : float | None
-        Positive finite interval between shots in ns. Defaults to the
-        experiment default.
+        Finite nonnegative wait between shots in ns. Defaults to the
+        experiment constant.
     time_integration : bool
         Whether to integrate each capture over time.
     n_bootstrap : int
@@ -2222,6 +2225,7 @@ def mcm_randomized_benchmarking(
     resolved_shot_interval = _validate_positive_real(
         DEFAULT_INTERVAL if shot_interval is None else shot_interval,
         name="shot_interval",
+        allow_zero=True,
     )
     resolved_n_bootstrap = _validate_nonnegative_integer(
         n_bootstrap,

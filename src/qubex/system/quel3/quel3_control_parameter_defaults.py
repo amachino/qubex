@@ -13,6 +13,7 @@ DEFAULT_FREQUENCY_MARGIN_GHZ: Final[dict[str, float]] = {
     "CTRL_FH": 0.1,
     "CTRL_2Q": 0.1,
     "CTRL_CR": 0.1,
+    "CTRL_RESET": 0.1,
     "PUMP": 0.1,
 }
 

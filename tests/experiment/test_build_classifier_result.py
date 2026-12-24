@@ -118,18 +118,28 @@ def test__build_classifier_uses_predict_counts_and_returns_figures(
     prepared_state_1 = np.array([1.0 + 0.0j, 0.9 + 0.0j, 0.0 + 0.0j])
     classifier = _PredictOnlyClassifier()
     figure_calls: list[go.Figure] = []
+    readout_options: dict[str, Any] = {
+        "shot_interval": 0,
+        "readout_amplitudes": {"Q00": 0.25},
+        "readout_duration": 256,
+        "readout_pre_margin": 16,
+        "readout_post_margin": 32,
+        "readout_amplification": True,
+    }
 
     def fake_obtain_reference_points(
         self: MeasurementService,
         targets: list[str],
-        **_: object,
+        **options: object,
     ) -> None:
         assert targets == ["Q00"]
+        assert options == readout_options
 
     def fake_measure_state_distribution(
         self: MeasurementService,
-        **_: object,
+        **options: object,
     ) -> list[object]:
+        assert {key: options[key] for key in readout_options} == readout_options
         return [
             SimpleNamespace(
                 data={"Q00": SimpleNamespace(kerneled=prepared_state_0)},
@@ -180,6 +190,7 @@ def test__build_classifier_uses_predict_counts_and_returns_figures(
         n_states=2,
         save_classifier=False,
         plot=False,
+        **readout_options,
     )
 
     assert classifier.classify_calls == 0

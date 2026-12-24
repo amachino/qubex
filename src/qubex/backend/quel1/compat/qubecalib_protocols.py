@@ -156,6 +156,9 @@ class CapSampledSequenceProtocol(Protocol):
     """Protocol for capture sampled-sequence objects."""
 
     modulation_frequency: float | None
+    prev_blank: int
+    padding: int
+    sub_sequences: Sequence[CapSampledSubSequenceProtocol]
 
     def __init__(
         self,
@@ -177,6 +180,7 @@ class CapSampledSubSequenceProtocol(Protocol):
     """Protocol for capture sub-sequence objects."""
 
     capture_slots: list[CaptureSlotsProtocol]
+    prev_blank: int
 
     def __init__(
         self,
@@ -220,6 +224,9 @@ class CaptureParamToolsProtocol(Protocol):
 
 class CaptureSlotsProtocol(Protocol):
     """Protocol for one capture slot entry."""
+
+    duration: int
+    post_blank: int | None
 
     def __init__(
         self,
@@ -299,6 +306,8 @@ class GenSampledSequenceProtocol(Protocol):
     """Protocol for generation sampled-sequence objects."""
 
     modulation_frequency: float | None
+    padding: int
+    sub_sequences: Sequence[GenSampledSubSequenceProtocol]
 
     def __init__(
         self,
@@ -317,6 +326,8 @@ class GenSampledSequenceProtocol(Protocol):
 
 class GenSampledSubSequenceProtocol(Protocol):
     """Protocol for generation sub-sequence objects."""
+
+    real: Any
 
     def __init__(
         self,
@@ -899,6 +910,8 @@ class SysdbProtocol(Protocol):
     """Protocol for low-level sysdb helpers used by qubex."""
 
     _relation_channel_target: list[tuple[str, str]]
+    skew: dict[str, int]
+    port_skew: dict[str, dict[int, int]]
 
     def load_skew_yaml(self, path: str) -> None:
         """Load skew YAML file into sysdb."""

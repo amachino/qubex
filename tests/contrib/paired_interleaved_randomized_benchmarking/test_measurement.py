@@ -160,7 +160,7 @@ def test_default_sweep_submits_all_pairs_and_reuses_each_pair_seed() -> None:
 
 
 def test_explicit_blocks_per_sweep_still_chunks_complete_pairs() -> None:
-    """A positive chunk size should remain available for smaller backend calls."""
+    """Acquire chunks of complete pairs with the explicit zero shot interval."""
     exp: Any = _Experiment()
 
     result = measure_paired_irb(
@@ -172,6 +172,7 @@ def test_explicit_blocks_per_sweep_still_chunks_complete_pairs() -> None:
         sequence_seed=11,
         acquisition_seed=22,
         blocks_per_sweep=2,
+        shot_interval=0,
     )
 
     assert [len(call["sweep_values"]) for call in exp.measurement_service.calls] == [
@@ -182,7 +183,9 @@ def test_explicit_blocks_per_sweep_still_chunks_complete_pairs() -> None:
         4,
         4,
     ]
+    assert all(call["shot_interval"] == 0 for call in exp.measurement_service.calls)
     assert result["Q0"]["acquisition"]["n_sweep_calls"] == 6
+    assert result["Q0"]["acquisition"]["shot_interval"] == 0
 
 
 def test_measurement_primitive_returns_schema_v2_for_named_candidates() -> None:

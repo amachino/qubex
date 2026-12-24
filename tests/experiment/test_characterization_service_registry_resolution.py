@@ -11,6 +11,7 @@ from qxpulse import FlatTop
 
 from qubex.experiment.models.result import Result
 from qubex.experiment.services.characterization_service import CharacterizationService
+from qubex.experiment.services.measurement_service import MeasurementService
 from tests.experiment.test_characterization_service_electrical_delay import (
     _FakeSystemManager,
 )
@@ -112,7 +113,6 @@ def test_measure_electrical_delay_resolves_labels_via_target_registry() -> None:
             data={"Q17": SimpleNamespace(kerneled=np.complex128(1.0 + 0.0j))}
         )
 
-    service = cast(Any, object.__new__(CharacterizationService))
     experiment_system = SimpleNamespace(
         target_registry=_TargetRegistry(),
         resolve_qubit_label=lambda label: _TargetRegistry.resolve_qubit_label(label),
@@ -123,24 +123,41 @@ def test_measure_electrical_delay_resolves_labels_via_target_registry() -> None:
             traits=SimpleNamespace(readout_cnco_center=8.5e9),
         ),
     )
-    service.__dict__["_experiment_context"] = SimpleNamespace(
-        experiment_system=experiment_system,
-        resolve_qubit_label=lambda label: experiment_system.resolve_qubit_label(label),
-        resolve_read_label=lambda label: experiment_system.resolve_read_label(label),
-        targets={
-            "RQ17": SimpleNamespace(
-                sideband="U",
-                fine_frequency=6.0,
-            )
-        },
-        reset_awg_and_capunits=lambda box_ids=None: reset_calls.append(box_ids),
-        modified_frequencies=_modified_frequencies,
-        system_manager=_FakeSystemManager(),
+    context = cast(
+        Any,
+        SimpleNamespace(
+            experiment_system=experiment_system,
+            resolve_qubit_label=lambda label: experiment_system.resolve_qubit_label(
+                label
+            ),
+            resolve_read_label=lambda label: experiment_system.resolve_read_label(
+                label
+            ),
+            targets={
+                "RQ17": SimpleNamespace(
+                    sideband="U",
+                    fine_frequency=6.0,
+                )
+            },
+            reset_awg_and_capunits=lambda box_ids=None: reset_calls.append(box_ids),
+            modified_frequencies=_modified_frequencies,
+            system_manager=_FakeSystemManager(),
+            measurement=SimpleNamespace(measure=_measure),
+        ),
     )
-    service.ctx.measurement = SimpleNamespace(measure=_measure)
-    service.__dict__["_calibration_service"] = SimpleNamespace()
-    service.__dict__["_pulse_service"] = SimpleNamespace(
-        readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
+    pulse = cast(
+        Any,
+        SimpleNamespace(
+            readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
+        ),
+    )
+    service = CharacterizationService(
+        experiment_context=context,
+        measurement_service=MeasurementService(
+            experiment_context=context, pulse_service=pulse
+        ),
+        calibration_service=cast(Any, None),
+        pulse_service=pulse,
     )
 
     tau = service.measure_electrical_delay(

@@ -26,14 +26,16 @@ from scipy.interpolate import PchipInterpolator
 
 from qubex import visualization as viz
 from qubex.analysis import fitting
-from qubex.contrib.experiment._single_shot_batch import measure_single_shot_batch
+from qubex.contrib.experiment._single_shot_batch import (
+    _resolve_shot_interval,
+    measure_single_shot_batch,
+)
 from qubex.contrib.experiment.gef_population_estimation import (
     bootstrap_gef_populations,
     measure_gef_populations,
 )
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
-from qubex.measurement.measurement_defaults import resolve_measurement_defaults
 from qubex.pulse import FlatTop, PulseSchedule, Waveform
 
 from .analysis import (
@@ -194,16 +196,6 @@ def _optional_seed(value: int | None) -> int | None:
     if value is None:
         return None
     return _nonnegative_integer(value, "gef_bootstrap_seed")
-
-
-def _positive_finite(value: float, name: str) -> float:
-    """Validate and normalize a positive finite real value."""
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise TypeError(f"{name} must be a real number.")
-    normalized = float(value)
-    if not np.isfinite(normalized) or normalized <= 0.0:
-        raise ValueError(f"{name} must be positive and finite.")
-    return normalized
 
 
 def _validate_gef_diagnostic_frequency_overrides(
@@ -1834,14 +1826,7 @@ def characterize_cr_dissipation(
     covariance_rcond = float(gef_covariance_rcond)
     if not np.isfinite(covariance_rcond) or not 0.0 <= covariance_rcond < 1.0:
         raise ValueError("gef_covariance_rcond must be in [0, 1).")
-    configured_interval = resolve_measurement_defaults(
-        exp.ctx.experiment_system.measurement_defaults
-    ).execution.shot_interval_ns
-    interval = (
-        _positive_finite(configured_interval, "configured shot_interval")
-        if shot_interval is None
-        else _positive_finite(shot_interval, "shot_interval")
-    )
+    interval = _resolve_shot_interval(exp, shot_interval)
     control = exp.ctx.resolve_qubit_label(control_qubit)
     target = exp.ctx.resolve_qubit_label(target_qubit)
     if control == target:

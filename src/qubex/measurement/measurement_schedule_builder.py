@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
-from qxpulse import PulseSchedule, RampType
+from qxpulse import PulseArray, PulseChannel, PulseSchedule, RampType, prepend_reset
 
 from qubex.system import ControlParameters, Mux, Target, TargetRegistry
 
@@ -72,44 +72,73 @@ class MeasurementScheduleBuilder:
         """Return the backend constraint profile used by this builder."""
         return self._constraint_profile
 
-    @staticmethod
-    def _copy_channel_frequencies(
-        *,
-        source: PulseSchedule,
-        destination: PulseSchedule,
-    ) -> None:
-        """Copy channel frequency metadata from one schedule to another."""
-        destination_labels = set(destination.labels)
-        destination.set_frequencies(
-            {
-                label: frequency
-                for label, frequency in source.get_frequencies().items()
-                if label in destination_labels
-            }
+    def _empty_schedule(
+        self, source: PulseSchedule, extra_labels: Sequence[str] = ()
+    ) -> PulseSchedule:
+        """Preserve channel metadata on the backend grid during assembly."""
+        frequencies = source.get_frequencies()
+        targets = source.get_targets()
+        frames = source.get_frames()
+        return PulseSchedule(
+            [
+                PulseChannel(
+                    label,
+                    sequence=PulseArray(sampling_period=self.sampling_period),
+                    frequency=frequencies.get(label),
+                    target=targets.get(label),
+                    frame=frames.get(label),
+                )
+                for label in dict.fromkeys([*source.labels, *extra_labels])
+            ]
         )
 
-    @staticmethod
     def _apply_frequency_overrides(
+        self,
         *,
         schedule: PulseSchedule,
+        body: PulseSchedule,
         frequencies: dict[str, float] | None,
+        shot_prefix: PulseSchedule | None,
     ) -> None:
-        """Apply validated frequency overrides to schedule channels."""
-        if frequencies is None:
+        """Apply frequency overrides while preserving calibrated reset carriers."""
+        if not frequencies and shot_prefix is None:
             return
 
+        frequencies = dict(frequencies or {})
         known_labels = set(schedule.labels)
         unknown_labels = sorted(set(frequencies) - known_labels)
         if unknown_labels:
             joined = ", ".join(f"`{label}`" for label in unknown_labels)
             raise ValueError(f"Unknown frequency override target(s): {joined}.")
 
+        reset_carriers = (
+            shot_prefix.get_frequencies() if shot_prefix is not None else {}
+        )
+        # A shared channel has one carrier for the whole shot. Include the
+        # configured default only if the body actually drives that channel.
+        body_carriers = body.get_frequencies()
+        for label, carrier in reset_carriers.items():
+            if carrier is None or label in frequencies or label not in body_carriers:
+                continue
+            default = self._targets[label].frequency
+            if body_carriers[label] is None and default != carrier:
+                if body.get_sampled_sequence(label).any():
+                    frequencies[label] = default
+
         resolved: dict[str, float] = {}
         for label, frequency in frequencies.items():
             value = float(frequency)
             if not math.isfinite(value):
                 raise ValueError(f"Frequency override for `{label}` must be finite.")
-            resolved[label] = value
+            carrier = reset_carriers.get(label)
+            if carrier is None:
+                resolved[label] = value
+            # GHz conversion can introduce roundoff for the same physical carrier.
+            elif not math.isclose(value, carrier, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError(
+                    f"Frequency override conflicts with the shot prefix for {label!r} "
+                    f"(reset {carrier} GHz, experiment {value} GHz)."
+                )
 
         schedule.set_frequencies(resolved)
 
@@ -117,6 +146,7 @@ class MeasurementScheduleBuilder:
         self,
         *,
         schedule: PulseSchedule,
+        shot_prefix: PulseSchedule | None = None,
         frequencies: dict[str, float] | None = None,
         readout_amplitudes: dict[str, float] | None = None,
         readout_duration: float | None = None,
@@ -154,6 +184,35 @@ class MeasurementScheduleBuilder:
             }
 
         if final_measurement:
+            readout_targets = list(
+                dict.fromkeys(
+                    self._resolve_read_label(label)
+                    for label in schedule.labels
+                    if not self._targets[label].is_pump
+                )
+            )
+        else:
+            readout_targets = [
+                label for label in schedule.labels if self._targets[label].is_read
+            ]
+
+        body = schedule
+        if shot_prefix is not None and shot_prefix.labels:
+            # Defer the shared carrier check to _apply_frequency_overrides
+            # when a temporary setting supersedes the body's own frequency.
+            if frequencies:
+                overridden = set(frequencies).intersection(
+                    body.labels, shot_prefix.labels
+                )
+                if any(body.get_frequency(label) is not None for label in overridden):
+                    schedule = body.copy()
+                    schedule.set_frequencies(dict.fromkeys(overridden))
+            schedule = self._prepend_shot_prefix(schedule, shot_prefix)
+        elif not final_measurement:
+            # Padding and carrier overrides must not modify a reusable shot body.
+            schedule = schedule.copy()
+
+        if final_measurement:
             sequence_duration = schedule.duration
             word_duration = self.constraint_profile.word_duration_ns
             if (
@@ -170,21 +229,9 @@ class MeasurementScheduleBuilder:
                 sequence_duration += (
                     self.constraint_profile.final_readout_guard_duration_ns
                 )
-            schedule.pad(total_duration=sequence_duration, pad_side="right")
-
-            readout_targets = list(
-                dict.fromkeys(
-                    [
-                        self._resolve_read_label(label)
-                        for label in schedule.labels
-                        if not self._targets[label].is_pump
-                    ]
-                )
-            )
-            with PulseSchedule(schedule.labels + readout_targets) as ps:
+            with self._empty_schedule(schedule, readout_targets) as ps:
                 ps.call(schedule)
-                self._copy_channel_frequencies(source=schedule, destination=ps)
-                ps.barrier()
+                ps.pad(total_duration=sequence_duration)
                 for target in readout_targets:
                     ps.add(
                         target,
@@ -200,10 +247,6 @@ class MeasurementScheduleBuilder:
                         ),
                     )
             schedule = ps
-        else:
-            readout_targets = [
-                label for label in schedule.labels if self._targets[label].is_read
-            ]
 
         if capture_targets is None:
             capture_targets = list(readout_targets)
@@ -239,13 +282,13 @@ class MeasurementScheduleBuilder:
                 mux = self._mux_dict[qubit_label]
                 if mux not in muxes:
                     muxes.append(mux)
-            with PulseSchedule() as ps_with_pumps:
+            with self._empty_schedule(schedule) as ps_with_pumps:
                 ps_with_pumps.call(schedule)
-                self._copy_channel_frequencies(
-                    source=schedule,
-                    destination=ps_with_pumps,
-                )
                 for mux in muxes:
+                    if shot_prefix is not None and mux.label in shot_prefix.labels:
+                        raise ValueError(
+                            f"Shot prefix channel {mux.label!r} conflicts with automatic readout amplification."
+                        )
                     pump_amplitude = self._control_params.get_pump_amplitude(mux.index)
                     ps_with_pumps.add(
                         mux.label,
@@ -262,7 +305,12 @@ class MeasurementScheduleBuilder:
                 raise ValueError("Invalid pulse schedule with pump pulses.")
             schedule = ps_with_pumps
 
-        self._apply_frequency_overrides(schedule=schedule, frequencies=frequencies)
+        self._apply_frequency_overrides(
+            schedule=schedule,
+            body=body,
+            frequencies=frequencies,
+            shot_prefix=shot_prefix,
+        )
 
         if plot:
             schedule.plot()
@@ -278,6 +326,26 @@ class MeasurementScheduleBuilder:
             pulse_schedule=schedule,
             capture_schedule=capture_schedule,
         )
+
+    def _prepend_shot_prefix(
+        self,
+        schedule: PulseSchedule,
+        prefix: PulseSchedule,
+    ) -> PulseSchedule:
+        """Prepend a drive block on the backend sampling grid."""
+        for label in prefix.labels:
+            if label not in self._targets:
+                raise ValueError(f"Unknown shot prefix channel {label!r}.")
+            if self._targets[label].is_read:
+                raise ValueError(f"Shot prefix cannot drive readout channel {label!r}.")
+
+        combined = prepend_reset(schedule, reset=prefix)
+        period = combined.get_sequence(combined.labels[0], copy=False).sampling_period
+        if period != self.sampling_period:
+            raise ValueError(
+                "The shot prefix and body sampling period must match the backend."
+            )
+        return combined
 
     def _build_capture_schedule(
         self,

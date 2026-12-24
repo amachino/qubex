@@ -10,9 +10,50 @@ from qxpulse import PulseSchedule
 
 from qubex.experiment.experiment import Experiment
 from qubex.experiment.services.characterization_service import CharacterizationService
+from qubex.experiment.services.measurement_service import MeasurementService
 from tests.experiment.test_characterization_service_electrical_delay import (
     _FakeSystemManager,
 )
+
+
+@pytest.fixture
+def spectroscopy_experiment():
+    """Provide real experiment services with mocked sweep planning and acquisition."""
+    ctx = SimpleNamespace(
+        resolve_qubit_label=lambda target: "Q00",
+        resolve_read_label=lambda target: "R00",
+        qubits={"Q00": SimpleNamespace(frequency=5.0)},
+        targets={"R00": SimpleNamespace(frequency=7.0)},
+        params=SimpleNamespace(
+            control_amplitude={"Q00": 0.1}, readout_amplitude={"Q00": 0.2}
+        ),
+        experiment_system=SimpleNamespace(
+            get_control_box_for_qubit=lambda target: SimpleNamespace(
+                traits=SimpleNamespace(ctrl_ssb="L")
+            )
+        ),
+        system_manager=_FakeSystemManager(),
+        modified_frequencies=lambda frequencies: nullcontext(),
+        measurement=SimpleNamespace(execute=Mock()),
+    )
+    pulse = cast(
+        Any,
+        SimpleNamespace(
+            readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
+        ),
+    )
+    measurement = MeasurementService(
+        experiment_context=cast(Any, ctx), pulse_service=pulse
+    )
+    exp = object.__new__(Experiment)
+    exp.__dict__["_measurement_service"] = measurement
+    exp.__dict__["_characterization_service"] = CharacterizationService(
+        experiment_context=cast(Any, ctx),
+        measurement_service=measurement,
+        calibration_service=cast(Any, None),
+        pulse_service=pulse,
+    )
+    return exp
 
 
 @pytest.mark.parametrize(
@@ -25,7 +66,9 @@ from tests.experiment.test_characterization_service_electrical_delay import (
     ],
 )
 @pytest.mark.parametrize("drive_mode", ["omitted", None, True, False])
-def test_experiment_spectroscopy_drive_timing(method, drive_mode, monkeypatch) -> None:
+def test_experiment_spectroscopy_drive_timing(
+    spectroscopy_experiment, method, drive_mode, monkeypatch
+) -> None:
     """Spectroscopy should separate control and readout only when explicitly requested."""
     schedules: list[PulseSchedule] = []
     confirm = Mock(side_effect=AssertionError("Spectroscopy must not prompt"))
@@ -53,37 +96,8 @@ def test_experiment_spectroscopy_drive_timing(method, drive_mode, monkeypatch) -
         schedules.append(schedule)
         return SimpleNamespace(data={"Q00": [SimpleNamespace(kerneled=1 + 1j)]})
 
-    ctx = SimpleNamespace(
-        resolve_qubit_label=lambda target: "Q00",
-        resolve_read_label=lambda target: "R00",
-        qubits={"Q00": SimpleNamespace(frequency=5.0)},
-        targets={"R00": SimpleNamespace(frequency=7.0)},
-        params=SimpleNamespace(
-            control_amplitude={"Q00": 0.1}, readout_amplitude={"Q00": 0.2}
-        ),
-        experiment_system=SimpleNamespace(
-            get_control_box_for_qubit=lambda target: SimpleNamespace(
-                traits=SimpleNamespace(ctrl_ssb="L")
-            )
-        ),
-        system_manager=_FakeSystemManager(),
-        modified_frequencies=lambda frequencies: nullcontext(),
-        reset_awg_and_capunits=lambda **kwargs: None,
-    )
-    ctx.measurement = SimpleNamespace(execute=execute)
-    service = CharacterizationService(
-        experiment_context=cast(Any, ctx),
-        measurement_service=cast(Any, SimpleNamespace(execute=execute)),
-        calibration_service=cast(Any, None),
-        pulse_service=cast(
-            Any,
-            SimpleNamespace(
-                readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
-            ),
-        ),
-    )
-    exp = object.__new__(Experiment)
-    exp.__dict__["_characterization_service"] = service
+    exp = spectroscopy_experiment
+    monkeypatch.setattr(exp.measurement_service.ctx.measurement, "execute", execute)
     monkeypatch.setattr(
         "qubex.experiment.services.characterization_service.fitting.fit_sqrt_lorentzian",
         Mock(return_value={}),
@@ -109,10 +123,12 @@ def test_experiment_spectroscopy_drive_timing(method, drive_mode, monkeypatch) -
     if method == "qubit_spectroscopy":
         kwargs["power_range"] = [-30, -20]
 
-    if method == "estimate_control_amplitude":
-        with pytest.warns(DeprecationWarning, match="measure_qubit_resonance"):
-            getattr(exp, method)("Q00", **kwargs)
-    else:
+    warning = (
+        pytest.warns(DeprecationWarning, match="measure_qubit_resonance")
+        if method == "estimate_control_amplitude"
+        else nullcontext()
+    )
+    with exp.use_reset("auto"), warning:
         getattr(exp, method)("Q00", **kwargs)
 
     assert len(schedules) == (6 if method == "qubit_spectroscopy" else 3)
@@ -132,6 +148,38 @@ def test_experiment_spectroscopy_drive_timing(method, drive_mode, monkeypatch) -
             assert readout.start == control.stop
         else:
             assert readout.start == control.start
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "scan_qubit_frequencies",
+        "qubit_spectroscopy",
+        "measure_qubit_resonance",
+        "estimate_control_amplitude",
+    ],
+)
+def test_spectroscopy_rejects_required_reset(
+    spectroscopy_experiment, method, monkeypatch
+):
+    """Required reset is rejected before planning a sweep or acquiring shots."""
+    exp = spectroscopy_experiment
+    ctx = exp.measurement_service.ctx
+    plan = Mock(side_effect=AssertionError("The sweep must not be planned"))
+    monkeypatch.setattr(ctx.system_manager, "plan_frequency_sweep", plan)
+    warning = (
+        pytest.warns(DeprecationWarning, match="measure_qubit_resonance")
+        if method == "estimate_control_amplitude"
+        else nullcontext()
+    )
+    with (
+        exp.use_reset("required"),
+        warning,
+        pytest.raises(ValueError, match="does not support shot reset"),
+    ):
+        getattr(exp, method)("Q00", frequency_range=[5.0, 5.01], plot=False)
+    plan.assert_not_called()
+    cast(Mock, ctx.measurement.execute).assert_not_called()
 
 
 @pytest.mark.parametrize("subrange_width", ["omitted", None, 0.9])

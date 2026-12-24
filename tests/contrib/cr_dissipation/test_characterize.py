@@ -435,6 +435,7 @@ def test_primary_gef_acquisition_is_split_by_protocol_and_shot_policy(
         "Q0",
         "Q1",
         n_shots=222,
+        shot_interval=0,
         gef_measurement_n_shots=444,
         gef_calibration_n_shots=888,
         gef_bootstrap_n_resamples=12,
@@ -447,6 +448,7 @@ def test_primary_gef_acquisition_is_split_by_protocol_and_shot_policy(
     )
 
     assert len(calls) == 3
+    assert all(call["shot_interval"] == 0 for call in calls)
     assert calls[0]["targets"] == ["Q0", "Q1"]
     assert calls[0]["n_shots"] == 444
     assert calls[0]["calibration_n_shots"] == 888

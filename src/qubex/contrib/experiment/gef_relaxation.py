@@ -21,13 +21,13 @@ from plotly.subplots import make_subplots
 from scipy.linalg import expm
 
 from qubex.analysis import fitting
+from qubex.contrib.experiment._single_shot_batch import _resolve_shot_interval
 from qubex.contrib.experiment.gef_population_estimation import (
     GefPopulationCalibration,
     measure_gef_populations,
 )
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
-from qubex.measurement.measurement_defaults import resolve_measurement_defaults
 from qubex.pulse import Blank, PulseSchedule
 
 from .readout_mist import (
@@ -518,16 +518,6 @@ def _positive_integer(value: int, name: str) -> int:
     return int(value)
 
 
-def _finite_positive(value: float, name: str) -> float:
-    """Validate one finite positive real value."""
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise TypeError(f"{name} must be a real number.")
-    normalized = float(value)
-    if not np.isfinite(normalized) or normalized <= 0.0:
-        raise ValueError(f"{name} must be positive and finite.")
-    return normalized
-
-
 def _optional_seed(value: int | None) -> int | None:
     """Validate an optional nonnegative acquisition seed."""
     if value is None:
@@ -962,13 +952,7 @@ def characterize_gef_relaxation(
     covariance_rcond = _validate_covariance_rcond(covariance_rcond)
     resolved_order = _validate_acquisition_order(acquisition_order)
     seed = _optional_seed(acquisition_seed)
-    configured_interval = resolve_measurement_defaults(
-        exp.ctx.experiment_system.measurement_defaults
-    ).execution.shot_interval_ns
-    interval = _finite_positive(
-        configured_interval if shot_interval is None else shot_interval,
-        "shot_interval",
-    )
+    interval = _resolve_shot_interval(exp, shot_interval)
     schedules, names_by_protocol = _build_schedules(
         exp,
         target_list,

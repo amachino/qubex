@@ -14,10 +14,9 @@ from scipy.linalg import block_diag
 
 from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
-from qubex.measurement.measurement_defaults import resolve_measurement_defaults
 from qubex.pulse import PulseSchedule
 
-from ._single_shot_batch import measure_single_shot_batch
+from ._single_shot_batch import _resolve_shot_interval, measure_single_shot_batch
 
 _CALIBRATION_STEPS = {
     "c1": (),
@@ -638,7 +637,7 @@ def calibrate_gef_population(
         Number of shots per calibration configuration. Defaults to 8192 and
         must be at least two to estimate the IQ moment covariance.
     shot_interval
-        Interval between shots in ns. When omitted, use the resolved
+        Finite nonnegative wait between shots in ns. When omitted, use the resolved
         `measurement_defaults.yaml` value.
     enable_tqdm
         Whether to show acquisition progress.
@@ -733,7 +732,7 @@ def measure_gef_populations(
         ignored when `calibration` is provided. When used, it must be at least
         two for the same covariance requirement.
     shot_interval
-        Interval between shots in ns. When omitted, use the resolved
+        Finite nonnegative wait between shots in ns. When omitted, use the resolved
         `measurement_defaults.yaml` value.
     covariance_rcond
         Relative cutoff used by covariance pseudo-inverses. Must be in `[0, 1)`.
@@ -1090,36 +1089,6 @@ def _resolve_shot_count(value: int | None, *, name: str, default: int) -> int:
     if resolved < 2:
         raise ValueError(f"{name} must be at least two.")
     return int(resolved)
-
-
-def _resolve_positive_real(
-    value: float | None,
-    *,
-    name: str,
-    default: float,
-) -> float:
-    """Resolve and validate a positive finite real-valued option."""
-    candidate = default if value is None else value
-    if isinstance(candidate, bool) or not isinstance(candidate, Real):
-        raise TypeError(f"{name} must be a real number.")
-    resolved = float(candidate)
-    if not np.isfinite(resolved) or resolved <= 0.0:
-        raise ValueError(f"{name} must be positive and finite.")
-    return resolved
-
-
-def _resolve_shot_interval(exp: Experiment, value: float | None) -> float:
-    """Resolve an explicit interval or the configured measurement default."""
-    if value is not None:
-        return _resolve_positive_real(value, name="shot_interval", default=value)
-    configured = resolve_measurement_defaults(
-        exp.ctx.experiment_system.measurement_defaults
-    ).execution.shot_interval_ns
-    return _resolve_positive_real(
-        value,
-        name="shot_interval",
-        default=configured,
-    )
 
 
 def _validate_nonnegative_integer(value: object, *, name: str) -> int:

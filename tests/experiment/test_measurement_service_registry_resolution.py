@@ -388,6 +388,21 @@ def test_check_noise_delegates_without_optional_noise_flags() -> None:
     ]
 
 
+def test_check_noise_rejects_required_reset_before_acquisition() -> None:
+    """A required shot reset is incompatible with an un-driven noise capture."""
+    service, captured = _make_service()
+
+    with (
+        service.use_reset("required"),
+        pytest.raises(
+            ValueError, match="Noise measurement does not support shot reset"
+        ),
+    ):
+        service.check_noise(targets=["custom-target"], duration=512, plot=False)
+
+    assert captured["measure_noise_calls"] == []
+
+
 def test_check_noise_returns_legacy_measure_result_and_plots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

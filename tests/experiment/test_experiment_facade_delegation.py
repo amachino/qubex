@@ -813,6 +813,7 @@ def test_run_measurement_delegates_to_measurement_service() -> None:
     result = asyncio.run(
         exp.run_measurement(
             schedule,
+            reset="required",
             frequencies={"Q00": 5.2},
             final_measurement=True,
             n_shots=256,
@@ -825,6 +826,7 @@ def test_run_measurement_delegates_to_measurement_service() -> None:
             "run_measurement",
             {
                 "schedule": schedule,
+                "reset": "required",
                 "frequencies": {"Q00": 5.2},
                 "readout_amplitudes": None,
                 "readout_duration": None,
@@ -856,6 +858,7 @@ def test_run_sweep_measurement_delegates_to_measurement_service() -> None:
     result = asyncio.run(
         exp.run_sweep_measurement(
             schedule,
+            reset="auto",
             sweep_values=sweep_values,
             final_measurement=True,
             shot_averaging=False,
@@ -870,6 +873,7 @@ def test_run_sweep_measurement_delegates_to_measurement_service() -> None:
             "run_sweep_measurement",
             {
                 "schedule": schedule,
+                "reset": "auto",
                 "sweep_values": sweep_values,
                 "frequencies": None,
                 "readout_amplitudes": None,
@@ -918,6 +922,7 @@ def test_run_ndsweep_measurement_delegates_to_measurement_service() -> None:
             "run_ndsweep_measurement",
             {
                 "schedule": schedule,
+                "reset": None,
                 "sweep_points": sweep_points,
                 "sweep_axes": sweep_axes,
                 "frequencies": None,

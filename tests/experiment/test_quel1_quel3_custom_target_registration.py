@@ -380,6 +380,7 @@ def test_register_custom_target_rejects_unexpected_deprecated_options() -> None:
     [
         (TargetType.CTRL_FH, "_qubit"),
         (TargetType.CTRL_2Q, "_qubit"),
+        (TargetType.CTRL_RESET, "_qubit"),
         (TargetType.READ, "_resonator"),
         (TargetType.PUMP, "_mux"),
     ],
@@ -792,8 +793,10 @@ def test_quel3_explicit_channel_is_a_logical_reference(quel3_registration: Any) 
     assert env.hardware.calls[0].port_id == "Q3:tx_p04"
 
 
+@pytest.mark.parametrize("target_type", [TargetType.CTRL_GE, TargetType.CTRL_RESET])
 def test_registered_custom_targets_compile_and_resolve_from_cache(
     quel3_registration: Any,
+    target_type: TargetType,
 ) -> None:
     """Custom drive and READ labels should compile into timelines resolved through the deployed cache."""
     from qubex.backend.quel3.execution.resources import Quel3PayloadAnalyzer
@@ -803,7 +806,7 @@ def test_registered_custom_targets_compile_and_resolve_from_cache(
     from qubex.pulse import PulseSchedule, Rect
 
     env = quel3_registration
-    _register_quel3(env, update_backend_settings=True)
+    _register_quel3(env, target_type=target_type, update_backend_settings=True)
     env.context.control_system.port = env.box.get_port(1)
     _register_quel3(
         env,

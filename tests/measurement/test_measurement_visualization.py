@@ -10,7 +10,7 @@ from typing import Any, cast
 import numpy as np
 import plotly.graph_objects as go
 import pytest
-from qxpulse import Blank, Gaussian, PulseSchedule
+from qxpulse import Arbitrary, Blank, Gaussian, PulseSchedule, Waveform
 
 import qubex.visualization as viz
 from qubex.measurement.classifiers import StateClassifierGMM, StateClassifierKMeans
@@ -301,6 +301,44 @@ def test_make_measurement_schedule_figure_hides_workaround_capture_by_default() 
     assert len(capture_shapes) == 1
     assert capture_shapes[0]["x0"] == 0.0
     assert capture_shapes[0]["x1"] == 8.0
+
+
+@pytest.mark.parametrize(("hide", "start"), [(False, 4), (True, 0)])
+def test_schedule_plot_keeps_reset_before_readout_on_its_sample_grid(
+    monkeypatch, hide, start
+):
+    """Hiding a workaround preserves the earlier reset, blank and readout timing."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 0.4)
+    with PulseSchedule() as pulses:
+        pulses.add("Q00-g0e1", Blank(4, sampling_period=2))
+        pulses.add("Q00-g0e1", Arbitrary([0.5, 0.5], sampling_period=2))
+        pulses.add("RQ00", Blank(8, sampling_period=2))
+        pulses.add("RQ00", Arbitrary([0.1, 0.1], sampling_period=2))
+    schedule = MeasurementSchedule(
+        pulse_schedule=pulses,
+        capture_schedule=CaptureSchedule(
+            captures=[
+                Capture(
+                    channels=["RQ00"], start_time=0, duration=4, is_workaround=True
+                ),
+                Capture(channels=["RQ00"], start_time=8, duration=4),
+            ]
+        ),
+    )
+
+    figure = make_measurement_schedule_figure(schedule, hide_workaround_capture=hide)
+
+    reset = cast(go.Scatter, figure.data[0])
+    assert reset.x == pytest.approx(np.arange(0, start + 10, 2), abs=1e-12)
+    assert reset.y is not None
+    assert reset.y[start // 2 : start // 2 + 2] == pytest.approx([0.5, 0.5], abs=1e-12)
+    shapes = figure.layout.shapes
+    assert any(
+        shape.x0 == start + 4 and shape.x1 == start + 8 and shape.y1 == 1
+        for shape in shapes
+    )
+    assert shapes[-1].x0 == start + 4
+    assert schedule.capture_schedule.captures[-1].start_time == 8
 
 
 def test_make_measurement_schedule_figure_can_show_workaround_capture() -> None:

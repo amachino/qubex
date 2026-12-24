@@ -281,11 +281,13 @@ def test_workflow_builds_three_preparations_and_returns_fit(
         "Q0",
         time_range=measurements.time_ns,
         acquisition_order="interleaved",
+        shot_interval=0,
         enable_tqdm=False,
         plot=False,
     )
 
     assert len(calls) == 1
+    assert calls[0]["shot_interval"] == 0
     assert len(calls[0]["sequences"]) == 3 * len(measurements.time_ns)
     assert tuple(calls[0]["sequences"])[:9] == (
         "initial_g/t_ns=0",

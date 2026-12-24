@@ -353,30 +353,7 @@ class Quel1MeasurementBackendAdapter:
     ) -> BackendExecutionRequest:
         """Build a QuEL backend execution request from measurement inputs."""
         self._validate_classification_config(config)
-        profile = self._constraint_profile
-        block_duration = profile.block_duration_ns
         measure_mode = MeasureMode.AVG if config.shot_averaging else MeasureMode.SINGLE
-        base_duration = schedule.pulse_schedule.duration
-        if profile.enforce_block_alignment and block_duration is not None:
-            interval_ns = int(
-                math.ceil((base_duration + config.shot_interval) / block_duration)
-                * block_duration
-            )
-            # Compatibility guard:
-            # Keep one extra block for interval<=0 because skew.yaml wait
-            # (and port_wait) is applied later as leading waveform padding in
-            # qubecalib; without this margin, converter-side packing/alignment
-            # can make trailing chunk blank words negative.
-            # Remove this workaround once qubecalib compatibility is no longer
-            # required in the QuEL-1 measurement path.
-            if config.shot_interval <= 0:
-                minimum_interval = int(
-                    math.ceil((base_duration + block_duration) / block_duration)
-                    * block_duration
-                )
-                interval_ns = max(interval_ns, minimum_interval)
-        else:
-            interval_ns = math.ceil(base_duration + config.shot_interval)
         gen_sampled_sequence, cap_sampled_sequence = self._create_sampled_sequences(
             schedule=schedule
         )
@@ -407,6 +384,13 @@ class Quel1MeasurementBackendAdapter:
             target: resource_map_by_lookup_target[lookup_target]
             for target, lookup_target in resource_lookup_target_by_target.items()
         }
+        interval_ns = self._resolve_interval_ns(
+            schedule_duration=schedule.pulse_schedule.duration,
+            shot_interval=config.shot_interval,
+            gen_sequences=gen_sampled_sequence,
+            cap_sequences=cap_sampled_sequence,
+            resource_map=resource_map,
+        )
         payload = Quel1ExecutionPayload(
             gen_sampled_sequence=gen_sampled_sequence,
             cap_sampled_sequence=cap_sampled_sequence,
@@ -422,6 +406,96 @@ class Quel1MeasurementBackendAdapter:
         return BackendExecutionRequest(
             payload=payload,
         )
+
+    def _resolve_interval_ns(
+        self,
+        *,
+        schedule_duration: float,
+        shot_interval: float,
+        gen_sequences: Mapping[str, GenSampledSequenceProtocol],
+        cap_sequences: Mapping[str, CapSampledSequenceProtocol],
+        resource_map: Mapping[str, list[dict[str, Any]]],
+    ) -> int:
+        """Fit the sampled generation and capture to a common shot period."""
+        profile = self._constraint_profile
+        block_samples = profile.block_length_samples
+        word_samples = profile.word_length_samples
+        if not profile.enforce_block_alignment or block_samples is None:
+            return math.ceil(schedule_duration + shot_interval)
+        if word_samples is None:
+            raise ValueError("word_length_samples is required for block alignment.")
+        block_ns = block_samples * profile.sampling_period_ns
+
+        # Preserve the previous one-block allowance when no wait is requested.
+        requested_wait = block_ns if shot_interval <= 0 else shot_interval
+        requested_blocks = math.ceil((schedule_duration + requested_wait) / block_ns)
+        generation_samples = self._minimum_generation_samples(
+            gen_sequences, resource_map
+        )
+        capture_samples = max(
+            (
+                self._minimum_capture_samples(sequence, block_samples, word_samples)
+                for sequence in cap_sequences.values()
+            ),
+            default=0,
+        )
+        minimum_samples = max(generation_samples, capture_samples)
+        minimum_blocks = (minimum_samples + block_samples - 1) // block_samples
+        return int(max(requested_blocks, minimum_blocks) * block_ns)
+
+    def _minimum_generation_samples(
+        self,
+        sequences: Mapping[str, GenSampledSequenceProtocol],
+        resource_map: Mapping[str, list[dict[str, Any]]],
+    ) -> int:
+        """Return the longest sampled output including the driver's leading padding."""
+        if not sequences:
+            return 0
+        backend = self._backend_controller
+        sysdb = backend.qubecalib.sysdb
+        boxpool = backend.boxpool if backend.is_connected else None
+        control_system = self._experiment_system.control_system
+        minimum_samples = 0
+        for target, sequence in sequences.items():
+            # The adapter emits one contiguous waveform per target.
+            waveform_samples = len(sequence.sub_sequences[0].real)
+            for resource in resource_map[target]:
+                box_name = resource["box"].box_name
+                port_number = resource["port"].port
+                # Use the same port directions as the sequencer during live execution.
+                is_output = (
+                    port_number in boxpool.get_box(box_name)[0].get_output_ports()
+                    if boxpool is not None
+                    else control_system.get_port(box_name, port_number).is_output_port
+                )
+                if not is_output:
+                    continue
+                padding = (
+                    sequence.padding
+                    + sysdb.skew.get(box_name, 0)
+                    + sysdb.port_skew.get(box_name, {}).get(port_number, 0)
+                )
+                minimum_samples = max(minimum_samples, waveform_samples + padding)
+        return minimum_samples
+
+    @staticmethod
+    def _minimum_capture_samples(
+        sequence: CapSampledSequenceProtocol, block_samples: int, word_samples: int
+    ) -> int:
+        """Return the repeating capture length with a trailing ADC word."""
+        subsequence = sequence.sub_sequences[0]
+        first_sample = sequence.prev_blank + subsequence.prev_blank + sequence.padding
+        slots = subsequence.capture_slots
+        end_sample = (
+            first_sample
+            + slots[-1].duration
+            + sum(slot.duration + (slot.post_blank or 0) for slot in slots[:-1])
+        )
+        # The driver moves block-aligned leading blank into the initial capture
+        # delay, rounds the capture end down to a word and needs one post-blank word.
+        repeat_start = first_sample // block_samples * block_samples
+        capture_end = end_sample // word_samples * word_samples
+        return capture_end - repeat_start + word_samples
 
     def build_measurement_result(
         self,

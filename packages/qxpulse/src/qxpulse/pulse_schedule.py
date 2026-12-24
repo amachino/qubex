@@ -11,9 +11,10 @@ and qubex.simulator.
 from __future__ import annotations
 
 import logging
+import math
 import warnings
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -89,7 +90,13 @@ class PulseSchedule:
             else:
                 raise TypeError("Invalid channels.")
 
-        self._offsets = defaultdict(lambda: 0.0)
+        self._offsets = defaultdict(
+            float,
+            {
+                label: channel.sequence.duration
+                for label, channel in self._channels.items()
+            },
+        )
         self._global_offset = 0.0
 
     def __enter__(self) -> PulseSchedule:
@@ -129,6 +136,8 @@ class PulseSchedule:
     def from_waveforms(
         cls,
         waveforms: Mapping[str, IQArray | Waveform],
+        *,
+        sampling_period: float | None = None,
     ) -> PulseSchedule:
         """
         Create a pulse schedule from waveforms.
@@ -137,23 +146,32 @@ class PulseSchedule:
         ----------
         waveforms : Mapping[str, IQArray | Waveform]
             The sampled waveforms or waveform objects for each channel.
+            All channels must share a sample count and sampling period.
+        sampling_period : float | None, optional
+            Sampling period in ns for raw IQ arrays. Waveform objects retain their
+            own period. Defaults to the current global period for arrays.
 
         Returns
         -------
         PulseSchedule
             The created pulse schedule.
         """
-        normalized_waveforms: dict[str, IQArray] = {
-            label: values.values if isinstance(values, Waveform) else values
-            for label, values in waveforms.items()
+        pulses = {
+            label: Arbitrary(waveform.values, sampling_period=waveform.sampling_period)
+            if isinstance(waveform, Waveform)
+            else Arbitrary(waveform, sampling_period=sampling_period)
+            for label, waveform in waveforms.items()
         }
 
-        if not len({len(v) for v in normalized_waveforms.values()}) == 1:
-            raise ValueError("Waveforms must have the same length.")
+        if (
+            len({(pulse.length, pulse.sampling_period) for pulse in pulses.values()})
+            != 1
+        ):
+            raise ValueError("Waveforms must have the same length and sampling period.")
 
         with cls() as sched:
-            for label, values in normalized_waveforms.items():
-                sched.add(label, Arbitrary(values))
+            for label, pulse in pulses.items():
+                sched.add(label, pulse)
         return sched
 
     @property
@@ -209,12 +227,13 @@ class PulseSchedule:
         >>> with PulseSchedule() as ps:
         ...     ps.add("Q01", FlatTop(duration=30, amplitude=1, tau=10))
         """
-        self._add_channels_if_not_exist([label])
-
-        self._channels[label].sequence.add(obj)
-
-        if isinstance(obj, Waveform):
+        self._add_channels_if_not_exist([label], source=obj)
+        sequence = self._channels[label].sequence
+        if isinstance(obj, Waveform) and obj.cached_duration:
+            if not self._offsets[label]:
+                sequence._sampling_period = obj.sampling_period
             self._offsets[label] += obj.cached_duration
+        sequence.add(obj)
 
     def barrier(
         self,
@@ -241,11 +260,16 @@ class PulseSchedule:
             labels = list(labels)
 
         self._add_channels_if_not_exist(labels)
-
+        if not labels:
+            return
+        latest = max(labels, key=self._offsets.__getitem__)
+        end = self._offsets[latest]
         for label in labels:
-            diff = self._max_offset(labels) - self._offsets[label]
+            diff = end - self._offsets[label]
             if diff > 0:
-                self.add(label, Blank(duration=diff))
+                reference = label if self._offsets[label] else latest
+                period = self._channels[reference].sequence.sampling_period
+                self.add(label, Blank(duration=diff, sampling_period=period))
 
     def call(
         self,
@@ -278,8 +302,10 @@ class PulseSchedule:
         if schedule == self:
             raise ValueError("Cannot call itself.")
 
-        self.barrier(schedule.labels)
         sequences = schedule.get_sequences(copy=copy)
+        for label, sequence in sequences.items():
+            self._add_channels_if_not_exist([label], source=sequence)
+        self.barrier(schedule.labels)
         for label, sequence in sequences.items():
             self.add(label, sequence)
 
@@ -320,7 +346,6 @@ class PulseSchedule:
                     new_sequence,
                 )
                 new_channel = new_sched._channels[label]
-                new_channel.sequence._sampling_period = new_sequence.sampling_period
                 new_channel.frequency = channel.frequency
                 new_channel.target = channel.target
                 new_channel.frame = channel.frame
@@ -383,6 +408,7 @@ class PulseSchedule:
             new_sched.add(label, channel.sequence.repeated(n))
             new_sched._channels[label].frequency = channel.frequency
             new_sched._channels[label].target = channel.target
+            new_sched._channels[label].frame = channel.frame
         return new_sched
 
     def inverted(self) -> PulseSchedule:
@@ -438,7 +464,7 @@ class PulseSchedule:
         )
         for i, (_, seq) in enumerate(sequences.items()):
             if time_unit == "ns":
-                times = np.append(seq.times, seq.times[-1] + seq.SAMPLING_PERIOD)
+                times = np.append(seq.times, seq.duration)
             else:
                 times = np.arange(seq.length + 1)
 
@@ -962,25 +988,33 @@ class PulseSchedule:
         """
         return self._offsets[label]
 
-    def _add_channels_if_not_exist(self, labels: list[str]):
+    def _add_channels_if_not_exist(
+        self, labels: list[str], *, source: Waveform | PhaseShift | None = None
+    ) -> None:
+        # Empty waveforms and frame shifts inherit the grid of the preceding delay.
+        sampling_period = None
+        if isinstance(source, Waveform) and (
+            source.cached_duration or not self._global_offset
+        ):
+            sampling_period = source.sampling_period
         for label in labels:
-            if label not in self.labels:
-                self._channels[label] = PulseChannel(label)
-                if self._global_offset > 0:
-                    self.add(label, Blank(duration=self._global_offset))
+            if label in self._channels:
+                continue
+            if sampling_period is None and self._global_offset > 0:
+                sampling_period = self._resolve_sampling_period()
+            sequence = PulseArray(sampling_period=sampling_period)
+            self._channels[label] = PulseChannel(label, sequence=sequence)
+            if self._global_offset > 0:
+                self.add(
+                    label,
+                    Blank(
+                        duration=self._global_offset,
+                        sampling_period=sequence.sampling_period,
+                    ),
+                )
 
-    def _max_offset(
-        self,
-        labels: list[str] | None = None,
-    ) -> float:
-        if labels is None:
-            offsets = list(self._offsets.values())
-        else:
-            offsets = [self._offsets[label] for label in labels]
-
-        max_offset = max(offsets, default=0.0)
-
-        return max_offset
+    def _max_offset(self) -> float:
+        return max(self._offsets.values(), default=0.0)
 
     def _resolve_sampling_period(self) -> float:
         """Return the unique schedule-contained sampling period."""
@@ -1038,3 +1072,167 @@ class PulseSchedule:
             DeprecationWarning,
             stacklevel=3,
         )
+
+
+def parallel_reset_schedules(resets: Collection[PulseSchedule]) -> PulseSchedule:
+    """
+    Combine aligned reset blocks on disjoint channels with a common end time.
+
+    The result preserves channel metadata and each block's post-drive wait.
+    All sampled waveforms must share a sampling period.
+    """
+    period = _common_sampling_period(resets)
+    durations = [_aligned_block_duration(reset, "reset", period) for reset in resets]
+    duration = max(durations, default=0.0)
+    result = PulseSchedule()
+    for reset, block_duration in zip(resets, durations, strict=True):
+        for label, source in reset._channels.items():
+            if label in result._channels:
+                raise ValueError(f"Parallel reset blocks share channel {label!r}.")
+            result._channels[label] = _merge_channel_metadata(
+                label, source, None, period
+            )
+            if block_duration < duration:
+                result.add(
+                    label,
+                    Blank(duration=duration - block_duration, sampling_period=period),
+                )
+            result.add(label, _copy_sequence_on_grid(source.sequence, period))
+    result._global_offset = result.duration
+    return result
+
+
+def prepend_reset(body: PulseSchedule, *, reset: PulseSchedule) -> PulseSchedule:
+    """
+    Place a reset block before an experiment pulse schedule.
+
+    Parameters
+    ----------
+    body : PulseSchedule
+        Experiment block with the same number of samples on each channel,
+        including any initial state preparation.
+    reset : PulseSchedule
+        Aligned reset block, including any post-drive wait. A schedule
+        without channels represents an empty block.
+
+    Returns
+    -------
+    PulseSchedule
+        Independent schedule with a common start time for all body channels.
+        Body labels retain their order and reset-only labels follow them.
+
+    Raises
+    ------
+    ValueError
+        If the blocks are unaligned, the sampled waveforms are on different
+        grids, channel metadata conflicts, or reset leaves a nonzero frame
+        shift on a channel shared with the body.
+
+    Examples
+    --------
+    >>> with PulseSchedule() as reset:
+    ...     reset.add("reset-tone", Arbitrary([0.1]))
+    >>> with PulseSchedule() as body:
+    ...     body.add("Q00", Arbitrary([0.2]))
+    >>> schedule = prepend_reset(body, reset=reset)
+    >>> schedule.length
+    2
+    """
+    period = _common_sampling_period((reset, body))
+    reset_duration = _aligned_block_duration(reset, "reset", period)
+    body_duration = _aligned_block_duration(body, "body", period)
+    labels = dict.fromkeys([*body.labels, *reset.labels])
+    result = PulseSchedule()
+    for label in labels:
+        reset_channel = reset._channels.get(label)
+        body_channel = body._channels.get(label)
+        if (
+            reset_channel is not None
+            and body_channel is not None
+            and not math.isclose(reset.get_final_frame_shift(label), 0.0, abs_tol=1e-12)
+        ):
+            raise ValueError(f"Channel {label!r} has a nonzero reset frame shift.")
+
+        result._channels[label] = _merge_channel_metadata(
+            label, body_channel, reset_channel, period
+        )
+        for source, duration in (
+            (reset_channel, reset_duration),
+            (body_channel, body_duration),
+        ):
+            if source is not None:
+                result.add(label, _copy_sequence_on_grid(source.sequence, period))
+            elif duration:
+                result.add(label, Blank(duration=duration, sampling_period=period))
+
+    result._global_offset = result.duration
+    return result
+
+
+def _common_sampling_period(blocks: Collection[PulseSchedule]) -> float:
+    """Return the sampling period shared by all nonempty waveforms."""
+    periods = {
+        period
+        for block in blocks
+        for channel in block._channels.values()
+        for period in _sampled_periods(channel.sequence)
+    }
+    period = next(iter(periods), Waveform.SAMPLING_PERIOD)
+    if len(periods) > 1 or not math.isfinite(period) or period <= 0:
+        raise ValueError("Pulse blocks must use a common positive sampling period.")
+    return period
+
+
+def _copy_sequence_on_grid(sequence: PulseArray, period: float) -> PulseArray:
+    """Copy a sequence with its container timing bound to the waveform grid."""
+    copied = sequence.copy()
+    copied._sampling_period = period
+    copied.reset_cached_duration()
+    return copied
+
+
+def _sampled_periods(sequence: PulseArray) -> Iterator[float]:
+    """Yield the sampling periods of the waveforms inside a pulse array."""
+    for waveform in sequence.waveforms:
+        if isinstance(waveform, PulseArray):
+            yield from _sampled_periods(waveform)
+        elif waveform.length:
+            yield waveform.sampling_period
+
+
+def _aligned_block_duration(block: PulseSchedule, name: str, period: float) -> float:
+    """Return the duration from the common channel sample count."""
+    first_channel = next(iter(block._channels.values()), None)
+    if first_channel is None:
+        return 0.0
+    if not block.is_valid():
+        raise ValueError(f"The {name} block must have aligned channels.")
+    return first_channel.sequence.length * period
+
+
+def _merge_channel_metadata(
+    label: str,
+    body: PulseChannel | None,
+    reset: PulseChannel | None,
+    sampling_period: float,
+) -> PulseChannel:
+    """Create an empty channel on the shared grid with merged metadata."""
+    channel = PulseChannel(label, sequence=PulseArray(sampling_period=sampling_period))
+    for field_name in ("frequency", "target", "frame"):
+        body_value = getattr(body, field_name, None)
+        reset_value = getattr(reset, field_name, None)
+        if body_value is not None and reset_value is not None:
+            matches = (
+                math.isclose(body_value, reset_value, rel_tol=0.0, abs_tol=1e-12)
+                if field_name == "frequency"
+                else body_value == reset_value
+            )
+            if not matches:
+                raise ValueError(
+                    f"Channel {label!r} has conflicting {field_name}: "
+                    f"body {body_value!r}, reset {reset_value!r}."
+                )
+        setattr(
+            channel, field_name, reset_value if reset_value is not None else body_value
+        )
+    return channel

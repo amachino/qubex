@@ -183,7 +183,7 @@ def test_measure_gef_populations_calibrates_first_and_measures_each_permutation(
         sequences={"prepared": preparation},
         n_shots=100,
         calibration_n_shots=100,
-        shot_interval=1234.0,
+        shot_interval=0,
         n_bootstrap=20,
         bootstrap_seed=11,
         bootstrap_confidence_level=0.90,
@@ -228,7 +228,7 @@ def test_measure_gef_populations_calibrates_first_and_measures_each_permutation(
         assert call["mode"] == "single"
         assert call["time_integration"] is True
         assert call["state_classification"] is False
-        assert call["shot_interval"] == 1234.0
+        assert call["shot_interval"] == 0
         assert call["enable_tqdm"] is True
 
     population = result.data["populations"]["prepared"]["Q0"]
@@ -461,16 +461,20 @@ def test_measure_gef_populations_rejects_empty_sequences() -> None:
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "message"),
+    ("kwargs", "error", "message"),
     [
-        ({"n_shots": True}, "n_shots"),
-        ({"calibration_n_shots": 2.5}, "calibration_n_shots"),
-        ({"shot_interval": True}, "shot_interval"),
-        ({"capture_index": True}, "capture_index"),
+        ({"n_shots": True}, TypeError, "n_shots"),
+        ({"calibration_n_shots": 2.5}, TypeError, "calibration_n_shots"),
+        ({"shot_interval": True}, TypeError, "shot_interval"),
+        ({"shot_interval": -1.0}, ValueError, "shot_interval"),
+        ({"shot_interval": np.nan}, ValueError, "shot_interval"),
+        ({"shot_interval": np.inf}, ValueError, "shot_interval"),
+        ({"capture_index": True}, TypeError, "capture_index"),
     ],
 )
 def test_measure_gef_populations_rejects_invalid_acquisition_options_first(
     kwargs: dict[str, object],
+    error: type[Exception],
     message: str,
 ) -> None:
     """Invalid acquisition options should fail before hardware measurements."""
@@ -478,7 +482,7 @@ def test_measure_gef_populations_rejects_invalid_acquisition_options_first(
     with PulseSchedule(["Q0"]) as preparation:
         preparation.add("Q0", Blank(duration=2.0))
 
-    with pytest.raises(TypeError, match=message):
+    with pytest.raises(error, match=message):
         measure_gef_populations(
             exp,  # type: ignore[arg-type]
             targets="Q0",

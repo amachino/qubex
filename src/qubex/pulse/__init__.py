@@ -25,6 +25,7 @@ from qxpulse import (
     VirtualZ,
     Waveform,
     get_sampling_period,
+    prepend_reset,
     set_sampling_period,
 )
 
@@ -51,5 +52,6 @@ __all__ = [
     "VirtualZ",
     "Waveform",
     "get_sampling_period",
+    "prepend_reset",
     "set_sampling_period",
 ]

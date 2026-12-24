@@ -119,6 +119,34 @@ def test_target_registry_resolves_qubit_and_phase_labels() -> None:
     assert registry.resolve_read_label("Q00-ef") == "RQ00"
 
 
+def test_reset_aliases_do_not_replace_ef_or_fh_targets() -> None:
+    """Reset aliases resolve to their qubit without taking over transition lookup."""
+    qubit = _make_qubit("Q00")
+    channel = _make_gen_channel()
+    reset_targets = [
+        Target.new_target(
+            label=label,
+            frequency=frequency,
+            object=qubit,
+            channel=channel,
+            type=TargetType.CTRL_RESET,
+        )
+        for label, frequency in (("Q00-f0g1", 1.6), ("Q00-ef-reset", 4.7))
+    ]
+    registry = TargetRegistry(
+        gen_targets=[
+            *reset_targets,
+            Target.new_ef_target(qubit=qubit, channel=channel),
+            Target.new_fh_target(qubit=qubit, channel=channel),
+        ]
+    )
+
+    for target in reset_targets:
+        assert registry.resolve_qubit_label(target.label) == "Q00"
+        assert registry.resolve_ef_label(target.label) == "Q00-ef"
+        assert registry.resolve_fh_label(target.label) == "Q00-fh"
+
+
 def test_target_registry_resolves_cr_labels() -> None:
     """Given registered CR targets, when resolving, then default and pair labels are returned."""
     registry = _build_registry()

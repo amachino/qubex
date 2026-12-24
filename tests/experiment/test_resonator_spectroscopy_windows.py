@@ -7,8 +7,10 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from qubex.experiment.services.characterization_service import CharacterizationService
-from tests.experiment.test_characterization_service_electrical_delay import _FakeContext
+from tests.experiment.test_characterization_service_electrical_delay import (
+    _FakeContext,
+    _make_service,
+)
 
 
 @pytest.mark.parametrize("subrange_width", ["omitted", None, 0.9])
@@ -17,13 +19,7 @@ def test_resonator_spectroscopy_scans_complete_frequency_range_per_power(
 ):
     """Each power runs the existing frequency scan and preserves its phase-difference row."""
     calls = []
-    ctx = _FakeContext()
-    service = CharacterizationService(
-        experiment_context=cast(Any, ctx),
-        measurement_service=cast(Any, None),
-        calibration_service=cast(Any, None),
-        pulse_service=cast(Any, None),
-    )
+    service = _make_service(_FakeContext())
     frequencies = np.array([5.0, 5.1, 5.4, 5.5])
     powers = np.array([-20.0, -10.0])
 
@@ -72,17 +68,7 @@ def test_resonator_spectroscopy_calibrates_delay_without_confirmation(monkeypatc
             }
         )
     )
-    service = CharacterizationService(
-        experiment_context=cast(Any, ctx),
-        measurement_service=cast(Any, None),
-        calibration_service=cast(Any, None),
-        pulse_service=cast(
-            Any,
-            SimpleNamespace(
-                readout_duration=2000, readout_pre_margin=0, readout_post_margin=0
-            ),
-        ),
-    )
+    service = _make_service(ctx)
     scan = Mock(return_value={"phases_diff": np.array([1.0, 2.0])})
     monkeypatch.setattr(service, "scan_resonator_frequencies", scan)
     confirm = Mock(side_effect=AssertionError("Spectroscopy must not prompt"))

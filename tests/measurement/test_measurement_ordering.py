@@ -279,6 +279,8 @@ def test_schedule_builder_applies_frequency_overrides_to_existing_channels() -> 
 
     assert result.pulse_schedule.get_frequency("Q00") == 5.1
     assert result.pulse_schedule.get_frequency("RQ00") == 9.8
+    assert schedule.get_frequency("Q00") is None
+    assert schedule.duration == 0
 
 
 def test_schedule_builder_keeps_frequency_overrides_after_final_measurement() -> None:
@@ -353,6 +355,9 @@ def test_schedule_builder_adds_default_final_readout_guard_for_quel1_profile() -
     ) * profile.sampling_period_ns
 
     assert gap_duration == pytest.approx(block_duration)
+    second = builder.build(schedule=schedule, final_measurement=True)
+    assert second.pulse_schedule.get_pulse_ranges() == pulse_ranges
+    assert schedule.duration == 16
 
 
 def test_schedule_builder_skips_final_readout_guard_when_disabled() -> None:
@@ -462,6 +467,7 @@ def test_backend_adapter_keeps_target_merge_order(monkeypatch) -> None:
         MethodType(_sampled_sequences, adapter),
         raising=False,
     )
+    monkeypatch.setattr(adapter, "_resolve_interval_ns", lambda **kwargs: 128)
 
     config = MeasurementConfig(
         n_shots=1,

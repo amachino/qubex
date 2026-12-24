@@ -175,7 +175,7 @@ def test_experiment_uses_terminal_captures_and_reports_induced_error(
         n_trials=2,
         seeds=[3, 5],
         n_shots=64,
-        shot_interval=1_000.0,
+        shot_interval=0,
         plot=False,
         save_image=False,
     )
@@ -243,6 +243,9 @@ def test_experiment_uses_terminal_captures_and_reports_induced_error(
     }
     assert fake_experiment.ctx.reset_calls == [{"Q0", "Q1"}]
     assert len(measurement_service.calls) == 18
+    assert all(
+        options["shot_interval"] == 0 for _, options in measurement_service.calls
+    )
     assert all(
         call[1]["final_measurement"] is True for call in measurement_service.calls
     )
@@ -1196,12 +1199,12 @@ def test_experiment_preserves_large_integer_seed(
     assert result.data["seeds"].tolist() == [seed]
 
 
-@pytest.mark.parametrize("shot_interval", [0.0, -1.0, np.nan, np.inf])
-def test_experiment_rejects_nonpositive_or_nonfinite_shot_interval(
+@pytest.mark.parametrize("shot_interval", [-1.0, np.nan, np.inf])
+def test_experiment_rejects_negative_or_nonfinite_shot_interval(
     fake_experiment: Any,
     shot_interval: float,
 ) -> None:
-    """The workflow should reject a nonpositive or nonfinite shot interval."""
+    """The workflow rejects negative and nonfinite shot intervals."""
     with pytest.raises(ValueError, match="shot_interval"):
         mcm_randomized_benchmarking(
             fake_experiment,

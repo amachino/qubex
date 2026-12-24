@@ -40,6 +40,31 @@ def test_empty_list():
     assert arr.times == pytest.approx([])
 
 
+def test_explicit_sampling_period_survives_array_transforms(monkeypatch):
+    """Arrays and their transforms retain an explicitly selected sampling grid."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 2.0)
+    arr = PulseArray([Arbitrary([0, 1, 2], sampling_period=0.4)], sampling_period=0.4)
+
+    for transformed in (arr, arr.flattened(), arr.inverted()):
+        assert transformed.sampling_period == 0.4
+        assert transformed.duration == pytest.approx(1.2)
+
+
+def test_plot_ends_on_the_arrays_sampling_grid(monkeypatch):
+    """The final step in the waveform plot uses the array's sampling period."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 2.0)
+    arr = PulseArray([Arbitrary([0, 1, 2], sampling_period=0.4)], sampling_period=0.4)
+    plots = []
+    monkeypatch.setattr(
+        "qxpulse.pulse_array.show_figure", lambda fig, **_: plots.append(fig)
+    )
+
+    arr.plot(show_physical_pulse=True)
+
+    [figure] = plots
+    assert figure.data[0].x == pytest.approx([0.0, 0.4, 0.8, 1.2])
+
+
 def test_init():
     """PulseArray should be initialized with valid parameters."""
     pulse_1 = Arbitrary([0, -0.5, +0.5j])
@@ -80,7 +105,27 @@ def test_repeated_updates_cached_duration(repetitions: int) -> None:
     assert arr.cached_duration == original_duration
 
 
-def test_paddded():
+@pytest.mark.parametrize("operation", ["add", "added", "pad", "padded"])
+def test_length_changes_invalidate_cached_duration(operation):
+    """Extending a previously scheduled array updates the next schedule's timing."""
+    array = PulseArray([Arbitrary([0.1])])
+    assert array.cached_duration == dt
+    if operation == "add":
+        array.add(Blank(dt))
+    elif operation == "added":
+        array = array.added(Blank(dt))
+    elif operation == "pad":
+        array.pad(2 * dt)
+    else:
+        array = array.padded(2 * dt)
+
+    with qx.pulse.PulseSchedule() as schedule:
+        schedule.add("Q00", array)
+
+    assert schedule.duration == pytest.approx(2 * dt, abs=1e-12)
+
+
+def test_padded():
     """PulseArray should be padded with zeros."""
     arr = PulseArray([Arbitrary([1, 1]), Arbitrary([2, 2])])
     padded = arr.padded(10 * dt)

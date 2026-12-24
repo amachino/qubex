@@ -170,7 +170,7 @@ data:
 
 | File | Scope | Unit | Effect | Legacy source |
 | --- | --- | --- | --- | --- |
-| `frequency_margin.yaml` | target type | frequency, usually `GHz` | Overrides target-deployment frequency margins by target type. Supported keys are `READ`, `CTRL_GE`, `CTRL_EF`, `CTRL_FH`, `CTRL_CR`, and `PUMP`. | `params.yaml:<chip_id>.frequency_margin` |
+| `frequency_margin.yaml` | target type | frequency, usually `GHz` | Overrides target-deployment frequency margins by target type. Supported keys are `READ`, `CTRL_GE`, `CTRL_EF`, `CTRL_FH`, `CTRL_2Q`, `CTRL_CR`, `CTRL_RESET`, and `PUMP`. On QuEL-3, `CTRL_RESET` defaults to 0.1 GHz on either side of the carrier. | `params.yaml:<chip_id>.frequency_margin` |
 | `control_amplitude.yaml` | qubit | dimensionless | Default control pulse amplitude. | `params.yaml:<chip_id>.control_amplitude` |
 | `readout_amplitude.yaml` | qubit | dimensionless | Default readout pulse amplitude. | `params.yaml:<chip_id>.readout_amplitude` |
 | `control_vatt.yaml` | qubit | integer or `null` | Control-line VATT setting for backends that support it. | `params.yaml:<chip_id>.control_vatt` |

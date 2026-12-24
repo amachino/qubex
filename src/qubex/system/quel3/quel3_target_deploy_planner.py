@@ -161,6 +161,7 @@ class Quel3TargetDeployPlanner:
             TargetType.CTRL_FH,
             TargetType.CTRL_2Q,
             TargetType.CTRL_CR,
+            TargetType.CTRL_RESET,
             TargetType.PUMP,
         ):
             return "TRANSMITTER"

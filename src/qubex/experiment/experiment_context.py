@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
 import numpy as np
 from numpy.typing import NDArray
+from qxpulse import PulseSchedule
 from rich.console import Console
 from rich.prompt import Confirm
 from rich.table import Table
@@ -72,6 +75,19 @@ from .models.rabi_param import RabiParam
 logger = logging.getLogger(__name__)
 
 console = Console()
+_FREQUENCY_SCOPES: ContextVar[
+    tuple[tuple[ExperimentContext, Mapping[str, float]], ...]
+] = ContextVar("qubex_frequency_scopes", default=())
+
+
+@dataclass(frozen=True)
+class RegisteredResetSchedule:
+    """Bind a verified pulse schedule to its system and generator targets."""
+
+    system: ExperimentSystem
+    targets: dict[str, Target]
+    drive_ports: frozenset[tuple[str, int | tuple[int, int]]]
+    schedule: PulseSchedule
 
 
 class ExperimentContext:
@@ -214,6 +230,7 @@ class ExperimentContext:
         self._classifier_type: Final = classifier_type
         self._configuration_mode: Final = configuration_mode
         self._calibration_valid_days: Final = calibration_valid_days
+        self.reset_schedules: dict[frozenset[str], RegisteredResetSchedule] = {}
         self._measurement = Measurement(
             chip_id=resolved_chip_id,
             system_id=system_id,
@@ -1119,6 +1136,7 @@ class ExperimentContext:
             TargetType.CTRL_FH,
             TargetType.CTRL_2Q,
             TargetType.CTRL_CR,
+            TargetType.CTRL_RESET,
             TargetType.UNKNOWN,
         ):
             return qubit
@@ -1236,9 +1254,24 @@ class ExperimentContext:
         """Temporarily override target frequencies within the context."""
         if frequencies is None:
             yield
-        else:
-            with self.system_manager.modified_frequencies(frequencies):
+            return
+
+        overrides = dict(frequencies)
+        with self.system_manager.modified_frequencies(overrides):
+            token = _FREQUENCY_SCOPES.set((*_FREQUENCY_SCOPES.get(), (self, overrides)))
+            try:
                 yield
+            finally:
+                _FREQUENCY_SCOPES.reset(token)
+
+    @property
+    def frequency_overrides(self) -> dict[str, float]:
+        """Return the effective temporary carrier settings for this Experiment."""
+        overrides: dict[str, float] = {}
+        for owner, scope in _FREQUENCY_SCOPES.get():
+            if owner is self:
+                overrides.update(scope)
+        return overrides
 
     def _resolve_dc_mux(self, mux: int | str | None = None) -> Mux:
         """Resolve the mux used for DC voltage operations."""

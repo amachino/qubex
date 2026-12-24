@@ -1,7 +1,7 @@
 """Acquire ordered single-shot schedules for contrib experiments."""
 
 from collections.abc import Sequence
-from numbers import Integral
+from numbers import Integral, Real
 
 import numpy as np
 from numpy.typing import NDArray
@@ -9,9 +9,24 @@ from numpy.typing import NDArray
 from qubex.backend.quel1 import Quel1BackendController
 from qubex.core.async_bridge import get_shared_async_bridge
 from qubex.experiment import Experiment
+from qubex.measurement.measurement_defaults import resolve_measurement_defaults
 from qubex.measurement.models import MeasurementSchedule
 from qubex.measurement.models.capture_schedule import CaptureSchedule
 from qubex.pulse import PulseSchedule
+
+
+def _resolve_shot_interval(exp: Experiment, value: float | None) -> float:
+    """Resolve the nonnegative wait using the configured default when omitted."""
+    if value is None:
+        value = resolve_measurement_defaults(
+            exp.ctx.experiment_system.measurement_defaults
+        ).execution.shot_interval_ns
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError("shot_interval must be a real number.")
+    interval = float(value)
+    if not np.isfinite(interval) or interval < 0.0:
+        raise ValueError("shot_interval must be nonnegative and finite.")
+    return interval
 
 
 def measure_single_shot_batch(
@@ -39,7 +54,7 @@ def measure_single_shot_batch(
     n_shots
         Validated shot count, at least two for the contrib estimators.
     shot_interval
-        Validated positive interval in ns.
+        Validated nonnegative interval in ns.
     enable_tqdm
         Whether the underlying sweep displays its progress bar.
     capture_index
@@ -79,31 +94,31 @@ def measure_single_shot_batch(
     if not schedules:
         return []
     schedules = tuple(schedules)
+    keep_final_capture = final_capture_only and not isinstance(
+        exp.backend_controller, Quel1BackendController
+    )
+    service = exp.measurement_service
 
     def build_schedule(index: int) -> PulseSchedule | MeasurementSchedule:
-        pulse_schedule = schedules[index].copy()
-        if not final_capture_only or isinstance(
-            exp.backend_controller, Quel1BackendController
-        ):
-            return pulse_schedule
-        measurement = exp.build_measurement_schedule(
-            pulse_schedule, final_measurement=True
+        body = schedules[int(index)].copy()
+        if not keep_final_capture:
+            return body
+        measurement = service.build_measurement_schedule(
+            body, final_measurement=True, reset=None
         )
-        # Replace the model to avoid retaining the cached `channels` mapping.
         return MeasurementSchedule(
             pulse_schedule=measurement.pulse_schedule,
             capture_schedule=CaptureSchedule(
                 captures=[
-                    windows[-1]
-                    for windows in measurement.capture_schedule.channels.values()
-                    if windows
+                    windows[-1].model_copy(update={"channels": [channel]})
+                    for channel, windows in measurement.capture_schedule.channels.items()
                 ]
             ),
         )
 
     result = get_shared_async_bridge(key="experiment").run_without_timeout(
-        lambda: exp.measurement_service.run_sweep_measurement(
-            lambda index: build_schedule(int(index)),
+        lambda: service.run_sweep_measurement(
+            build_schedule,
             sweep_values=np.arange(len(schedules)),
             n_shots=n_shots,
             shot_interval=shot_interval,
@@ -111,6 +126,8 @@ def measure_single_shot_batch(
             time_integration=True,
             state_classification=False,
             final_measurement=True,
+            # Prebuilt schedules already have the current reset policy applied.
+            reset="off" if keep_final_capture else None,
             plot=False,
             enable_tqdm=enable_tqdm,
         ),

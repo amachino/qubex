@@ -13,6 +13,7 @@ class TargetType(Enum):
     CTRL_FH = "CTRL_FH"
     CTRL_2Q = "CTRL_2Q"
     CTRL_CR = "CTRL_CR"
+    CTRL_RESET = "CTRL_RESET"
     READ = "READ"
     PUMP = "PUMP"
     UNKNOWN = "UNKNOWN"

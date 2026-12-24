@@ -29,6 +29,7 @@ class MeasurementPulseFactory:
         mux_dict: Mapping[str, Mux],
         target_registry: TargetRegistry | None = None,
         measurement_defaults: Mapping[str, Any] | MeasurementDefaults | None = None,
+        sampling_period: float | None = None,
     ) -> None:
         """
         Initialize a measurement pulse factory.
@@ -39,10 +40,13 @@ class MeasurementPulseFactory:
             Control parameters providing readout and pump amplitudes.
         mux_dict : Mapping[str, Mux]
             Mapping from qubit label to mux metadata.
+        sampling_period : float | None, optional
+            Backend sampling period in ns. Defaults to the waveform sampling period.
         """
         self._control_params = control_params
         self._mux_dict = mux_dict
         self._target_registry = target_registry or TargetRegistry()
+        self._sampling_period = sampling_period
         self._measurement_defaults: ResolvedMeasurementDefaults = (
             resolve_measurement_defaults(measurement_defaults)
         )
@@ -166,15 +170,17 @@ class MeasurementPulseFactory:
             tau=ramp_time,
             beta=drag_coeff,
             type=ramp_type,
+            sampling_period=self._sampling_period,
         )
         return PulseArray(
             [
-                Blank(pre_margin),
+                Blank(pre_margin, sampling_period=self._sampling_period),
                 pulse.padded(
                     total_duration=duration + post_margin,
                     pad_side="right",
                 ),
-            ]
+            ],
+            sampling_period=self._sampling_period,
         )
 
     def pump_pulse(
@@ -238,4 +244,5 @@ class MeasurementPulseFactory:
             amplitude=amplitude,
             tau=ramp_time,
             type=ramp_type,
+            sampling_period=self._sampling_period,
         )

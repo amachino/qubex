@@ -739,13 +739,16 @@ def _validate_optional_rng_seed(value: object, *, name: str) -> int | None:
     return resolved
 
 
-def _validate_positive_real(value: object, *, name: str) -> float:
-    """Return a positive finite floating-point value."""
+def _validate_positive_real(
+    value: object, *, name: str, allow_zero: bool = False
+) -> float:
+    """Validate a finite real value, allowing zero when requested."""
+    bound = "nonnegative" if allow_zero else "positive"
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
-        raise TypeError(f"`{name}` must be a positive real number.")
+        raise TypeError(f"`{name}` must be a {bound} real number.")
     resolved = float(value)
-    if not np.isfinite(resolved) or resolved <= 0:
-        raise ValueError(f"`{name}` must be positive and finite.")
+    if not np.isfinite(resolved) or resolved < 0 or (resolved == 0 and not allow_zero):
+        raise ValueError(f"`{name}` must be {bound} and finite.")
     return resolved
 
 
@@ -1495,6 +1498,7 @@ def _resolve_target_acquisition(
         shot_interval=_validate_positive_real(
             shot_interval,
             name="shot_interval",
+            allow_zero=True,
         ),
         time_integration=_validate_boolean(
             time_integration,
@@ -2601,7 +2605,7 @@ def measure_paired_irb(
     n_shots : int | None, optional
         Shots per sweep point. Defaults to the experiment constant.
     shot_interval : float | None, optional
-        Shot interval in ns. Defaults to the experiment constant.
+        Finite nonnegative wait between shots in ns. Defaults to the experiment constant.
     time_integration : bool, optional
         Integrate readout data over time. Defaults to `True`.
     sweep_timeout : float, optional
@@ -6214,7 +6218,7 @@ def paired_interleaved_randomized_benchmarking(
     n_shots : int | None, optional
         Shots per sweep point. Defaults to the experiment constant.
     shot_interval : float | None, optional
-        Shot interval in ns. Defaults to the experiment constant.
+        Finite nonnegative wait between shots in ns. Defaults to the experiment constant.
     time_integration : bool, optional
         Integrate readout data over time. Defaults to `True`.
     sweep_timeout : float, optional
