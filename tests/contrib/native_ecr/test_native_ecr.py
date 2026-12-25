@@ -23,7 +23,7 @@ from qubex.experiment.models.calibration_note import CalibrationNote
 from qubex.measurement.measurement_constraint_profile import (
     MeasurementConstraintProfile,
 )
-from qubex.pulse import Arbitrary, FlatTop, Rect, get_sampling_period
+from qubex.pulse import Arbitrary, FlatTop, PulseSchedule, Rect, get_sampling_period
 
 _CONTROL = "Q0"
 _TARGET = "Q1"
@@ -590,8 +590,48 @@ def test_sweep_expansion_bounds_the_size_of_an_uneven_grid(
     """Keep a tiny boundary step from scheduling thousands of extra measurements."""
     extra = _extra_points(np.asarray(amplitudes), side, limit=0.55)
 
-    assert 1 <= len(extra) <= 33
+    assert 1 <= len(extra) <= 17
     assert extra[-1 if side == "upper" else 0] == pytest.approx(end)
+
+
+@pytest.mark.parametrize("plot", [True, False])
+def test_calibration_reports_parameters_and_coherence_when_plotting(
+    experiment: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    plot: bool,
+) -> None:
+    """Display the native gate report and waveform only when plotting is enabled."""
+    coherence = {
+        "t1": {_CONTROL: 115700, _TARGET: 114400},
+        "t2_echo": {_CONTROL: 71300, _TARGET: 62300},
+    }
+    experiment.ctx.system_manager = SimpleNamespace(
+        config_loader=SimpleNamespace(load_param_data=coherence.__getitem__)
+    )
+    shown = []
+    monkeypatch.setattr(Figure, "show", lambda _: None)
+    monkeypatch.setattr(
+        PulseSchedule, "plot", lambda schedule, **_: shown.append(schedule)
+    )
+
+    result = calibrate_native_ecr(
+        experiment, _CR, duration=64, x180_overlap=4, plot=plot
+    )
+
+    report = capsys.readouterr().out
+    if plot:
+        assert "Calibrated CR parameters:" in report
+        assert "Native ECR coherence limit:" in report
+        assert "144 ns" in report
+        assert "115.7 μs" in report
+        assert "Repeated-gate joint fit:" not in report
+        assert shown == [result["pulse_schedule"]]
+    else:
+        assert report == ""
+        assert shown == []
+    annotations = result.get_figure().to_plotly_json()["layout"]["annotations"]
+    assert any(item["showarrow"] and "0.500000" in item["text"] for item in annotations)
 
 
 def test_plot_renderer_failure_keeps_a_successful_result(

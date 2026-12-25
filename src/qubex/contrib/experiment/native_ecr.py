@@ -13,6 +13,7 @@ from plotly.subplots import make_subplots
 from qxpulse.waveform import is_sampling_period_multiple
 from scipy.optimize import least_squares
 
+from qubex.analysis.util import calc_2q_gate_coherence_limit
 from qubex.core.async_bridge import get_shared_async_bridge
 from qubex.experiment.experiment_constants import (
     CALIBRATION_SHOTS,
@@ -47,7 +48,7 @@ logger = logging.getLogger(__name__)
 _NOTE_KEY = "native_ecr_params"
 _REPETITIONS = (1, 3, 5)
 _SWEEP_FRACTION = 0.16
-_SWEEP_POINTS = 33
+_SWEEP_POINTS = 17
 _DURATION_UNIT = 16.0
 _ROTARY_MULTIPLE = 9.0
 _MIN_RAMSEY_CONTRAST = 0.1
@@ -265,7 +266,7 @@ def calibrate_native_ecr(
     x180_overlap
         Overlap in ns between the control X180 and each adjacent CR lobe.
     amplitude_range
-        Optional initial amplitude grid. Defaults to 33 points around the
+        Optional initial amplitude grid. Defaults to 17 points around the
         predicted amplitude.
     rotary_multiple
         Rotary drive rate relative to the characterized ZX rate.
@@ -276,7 +277,7 @@ def calibrate_native_ecr(
         also limits the sum of simultaneous drive magnitudes on each shared output.
     max_expansions
         Maximum number of times to extend a boundary-limited sweep. Each
-        extension adds at most 33 amplitudes.
+        extension adds at most 17 amplitudes.
     n_shots
         Shots per sequence for both the amplitude sweep and the optional
         Stark Ramsey measurement.
@@ -291,8 +292,8 @@ def calibrate_native_ecr(
     store_params
         Update the experiment's calibration note and save it to disk on success.
     plot
-        Display diagnostic figures for accepted and rejected fits. The result
-        always retains the available figures.
+        Display fit diagnostics and, on success, the calibrated parameters,
+        available coherence estimate, and final pulse waveform.
 
     Returns
     -------
@@ -411,6 +412,15 @@ def calibrate_native_ecr(
         return _finish_result(rejected, plot=plot)
 
     calibrated = params.at_amplitude(fit.amplitude)
+    figure.add_annotation(
+        x=fit.amplitude,
+        y=0,
+        text=f"CR amplitude = {fit.amplitude:.6f}",
+        showarrow=True,
+        arrowhead=2,
+        ax=45 if fit.amplitude <= np.mean(sweep.amplitudes) else -45,
+        ay=-55,
+    )
     schedule = _build_native_ecr(cr_label, pair, pi, calibrated, stark)
     entry = {
         "target": cr_label,
@@ -441,9 +451,63 @@ def calibrate_native_ecr(
         angle_slope=fit.slope,
         contrasts=dict(zip(_REPETITIONS, fit.contrasts, strict=True)),
     )
-    return _finish_result(
-        Result(data=data, figure=figure, figures=figures or None), plot=plot
-    )
+    result = Result(data=data, figure=figure, figures=figures or None)
+    if plot:
+        _print_calibrated_parameters(exp, pair, calibrated, schedule.duration)
+    _finish_result(result, plot=plot)
+    if plot:
+        try:
+            schedule.plot(
+                title=f"Native ECR sequence ({cr_label})", show_physical_pulse=True
+            )
+        except Exception:
+            logger.warning("Could not display the native ECR waveform.", exc_info=True)
+    return result
+
+
+def _print_calibrated_parameters(
+    exp: Experiment, pair: tuple[str, str], params: _PulseParams, gate_time: float
+) -> None:
+    """Report the calibrated waveform and its coherence-limited fidelity."""
+    print("Calibrated CR parameters:")
+    for label, value in (
+        ("CR duration", params.duration),
+        ("CR ramptime", params.ramptime),
+        ("X180 overlap", params.x180_overlap),
+    ):
+        print(f"  {label:<17}: {value:.1f} ns")
+    for label, value in (
+        ("CR amplitude", params.cr_amplitude),
+        ("CR phase", params.cr_phase),
+        ("CR beta", params.cr_beta),
+        ("Cancel amplitude", params.cancel_amplitude),
+        ("Cancel phase", params.cancel_phase),
+        ("Cancel beta", params.cancel_beta),
+        ("Rotary amplitude", params.rotary_amplitude),
+    ):
+        print(f"  {label:<17}: {value:.6f}")
+
+    control, target = pair
+    try:
+        loader = exp.ctx.system_manager.config_loader
+        t1_data = loader.load_param_data("t1")
+        t2_data = loader.load_param_data("t2_echo")
+        t1 = (float(t1_data[control]), float(t1_data[target]))
+        t2 = (float(t2_data[control]), float(t2_data[target]))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return
+    if not all(math.isfinite(time) and time > 0 for time in (*t1, *t2)):
+        return
+    fidelity = calc_2q_gate_coherence_limit(gate_time=gate_time, t1=t1, t2=t2)[
+        "fidelity"
+    ]
+    print("\nNative ECR coherence limit:")
+    print(f"  Gate time       : {gate_time:g} ns")
+    print(f"  T1 (control)    : {t1[0] / 1000:.1f} μs")
+    print(f"  T1 (target)     : {t1[1] / 1000:.1f} μs")
+    print(f"  T2 (control)    : {t2[0] / 1000:.1f} μs")
+    print(f"  T2 (target)     : {t2[1] / 1000:.1f} μs")
+    print(f"  Coherence limit : {100 * fidelity:.2f} %")
 
 
 def _compensate_pi(pi: Waveform, cr_window: _IQ, reference: _StarkShift) -> Waveform:
