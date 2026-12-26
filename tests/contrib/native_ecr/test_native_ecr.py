@@ -19,11 +19,19 @@ from qubex.contrib.experiment.native_ecr import (
     native_ecr,
 )
 from qubex.experiment.experiment_constants import CALIBRATION_SHOTS
+from qubex.experiment.experiment_exceptions import CalibrationMissingError
 from qubex.experiment.models.calibration_note import CalibrationNote
 from qubex.measurement.measurement_constraint_profile import (
     MeasurementConstraintProfile,
 )
-from qubex.pulse import Arbitrary, FlatTop, PulseSchedule, Rect, get_sampling_period
+from qubex.pulse import (
+    Arbitrary,
+    Drag,
+    FlatTop,
+    PulseSchedule,
+    Rect,
+    get_sampling_period,
+)
 
 _CONTROL = "Q0"
 _TARGET = "Q1"
@@ -115,9 +123,10 @@ def experiment(tmp_path: Path) -> Any:
             "zx_rotation_rate": 1 / (8 * 56 * 0.5),
         },
     )
-    x180 = FlatTop(duration=24, amplitude=0.25, tau=4)
+    x180 = Drag(duration=24, amplitude=0.25, beta=0.4)
     x90 = FlatTop(duration=16, amplitude=0.12, tau=4)
     return SimpleNamespace(
+        calib_note=note,
         ctx=SimpleNamespace(
             calib_note=note,
             calibration_valid_days=14,
@@ -144,6 +153,7 @@ def experiment(tmp_path: Path) -> Any:
             },
         ),
         pulse=SimpleNamespace(
+            get_drag_pi_pulse=lambda target: x180,
             x180=lambda target: x180,
             x90=lambda target: x90,
             readout=lambda target: Rect(duration=32, amplitude=0.1),
@@ -161,14 +171,18 @@ def test_stark_ramsey_resolves_the_physical_frequency_sign(
     experiment: Any, shift: float
 ) -> None:
     """Control-only XY Ramsey keeps the interval fixed and recovers either Stark sign."""
-    calibrate_native_ecr(experiment, _CR, duration=64, x180_overlap=4, plot=False)
+    calibrate_native_ecr(experiment, _CR, zx45_duration=64, x180_overlap=4, plot=False)
     experiment.measurement_service.stark_shift = shift
     result = measure_cr_stark_shift(experiment, _CR, plot=False)
 
     assert result["shift_ghz"] == pytest.approx(shift, abs=1e-12)
     assert result["reference_amplitude"] == pytest.approx(0.5, abs=1e-8)
     assert result.figures is not None
-    assert set(result.figures) == {"xy", "contrast", "phase"}
+    assert set(result.figures) == {"phase"}
+    phase_plot = result.get_figure("phase").to_plotly_json()
+    assert [trace["mode"] for trace in phase_plot["data"]] == ["lines", "markers"]
+    assert "Reference CR amplitude = 0.500000" in phase_plot["layout"]["title"]["text"]
+    assert f"Stark shift = {shift * 1000:+.2f}" in phase_plot["layout"]["title"]["text"]
     (points,) = experiment.measurement_service.ramsey_calls
     assert experiment.measurement_service.ramsey_shots == [CALIBRATION_SHOTS]
     assert len(points) == 52
@@ -184,6 +198,29 @@ def test_standalone_stark_ramsey_uses_the_tomography_estimate(experiment: Any) -
 
     rate = experiment.ctx.calib_note.cr_params[_CR]["zx_rotation_rate"]
     assert result["reference_amplitude"] == pytest.approx(1 / (8 * rate * (80 - 8)))
+
+
+def test_stark_calibration_handles_a_one_sample_cr_flat_top(experiment: Any) -> None:
+    """With no ramps, even the shortest flat top needs no DRAG derivative."""
+    seed = experiment.calib_note.cr_params[_CR]
+    seed["ramptime"] = 0.0
+    seed["cancel_beta"] = 0.125
+    experiment.measurement_service.stark_shift = 0.0
+    dt = get_sampling_period()
+
+    result = calibrate_native_ecr(
+        experiment,
+        _CR,
+        zx45_duration=56,
+        stark_compensation=True,
+        stark_flattop_lengths=[0.0, dt, 2 * dt],
+        plot=False,
+    )
+
+    assert result["success"] is True
+    (points,) = experiment.measurement_service.ramsey_calls
+    assert np.count_nonzero(points[0].values[_CR]) == 0
+    assert np.count_nonzero(points[4].values[_CR]) == 1
 
 
 def test_stark_ramsey_uses_the_registered_cr_label(experiment: Any) -> None:
@@ -226,7 +263,7 @@ def test_stark_compensation_is_applied_before_the_final_sweep(experiment: Any) -
     result = calibrate_native_ecr(
         experiment,
         _CR,
-        duration=64,
+        zx45_duration=64,
         x180_overlap=8,
         stark_compensation=True,
         n_shots=512,
@@ -236,11 +273,24 @@ def test_stark_compensation_is_applied_before_the_final_sweep(experiment: Any) -
     assert experiment.measurement_service.ramsey_shots == [512]
     assert {call.n_shots for call in experiment.measurement_service.calls} == {512}
     assert result["stark_ramsey"]["reference_amplitude"] == pytest.approx(0.5)
+    assert result["stark_ramsey"]["stderr_ghz"] >= 0
     assert result["success"] is True
     assert result["root"] == pytest.approx(0.54)
     assert result["amplitude_range"][-1] == pytest.approx(0.58)
     assert result.figures is not None
-    assert "stark_compensation" in result.figures
+    assert set(result.figures) == {"stark_phase"}
+    experiment.calib_note.save()
+    reloaded = CalibrationNote("chip", file_path=experiment.calib_note.file_path)
+    saved = reloaded.get_property(_NOTE_KEY, _CR, valid_days=14)
+    assert saved == result["native_ecr_calibration"]
+    assert saved["zx45_duration"] == 64.0
+    assert saved["stark_shift"] == pytest.approx(0.007)
+    assert saved["stark_shift_reference_amplitude"] == pytest.approx(0.5)
+    expected_beta = -1 / (2 * np.pi * (5.0 - 5.2))
+    assert saved["cr_beta"] == pytest.approx(expected_beta)
+    assert {"duration", "shift_ghz", "stderr_ghz"}.isdisjoint(saved)
+    experiment.calib_note = reloaded
+    experiment.ctx.calib_note = reloaded
     plain = native_ecr(experiment, _CR, stark_compensation=False)
     corrected = native_ecr(experiment, _CR)
     for label in (_CR, _TARGET):
@@ -253,6 +303,14 @@ def test_stark_compensation_is_applied_before_the_final_sweep(experiment: Any) -
         corrected.values[_CONTROL], result["pulse_schedule"].values[_CONTROL]
     )
     first_trial = experiment.measurement_service.calls[0]
+    ramsey_point = experiment.measurement_service.ramsey_calls[0][0]
+    for sequence in (ramsey_point, first_trial.schedule):
+        lobe = next(
+            wave
+            for wave in sequence.get_sequence(_CR).get_flattened_waveforms()
+            if isinstance(wave, FlatTop)
+        )
+        assert lobe.beta == pytest.approx(expected_beta)
     trial = native_ecr(experiment, _CR, cr_amplitude=float(first_trial.amplitudes[0]))
     np.testing.assert_allclose(
         first_trial.schedule.values[_CONTROL], trial.values[_CONTROL], atol=1e-12
@@ -275,7 +333,7 @@ def test_pi_chirp_is_centered_and_tracks_the_complex_cr_power(shift: float) -> N
     """RF frequency follows IQ power in both lobes and vanishes in the gap."""
     cr = np.array([0.4 + 0.1j, 0.2 - 0.15j, 0, 0, 0, -0.2 - 0.15j, -0.4 + 0.1j])
     pi = Arbitrary(np.linspace(0.2, 0.6, cr.size) + 0.1j)
-    reference = _StarkShift(shift, 0.4, 0.0001)
+    reference = _StarkShift(shift, 0.4)
     corrected = _compensate_pi(pi, cr, reference)
     phase = np.unwrap(np.angle(corrected.values / pi.values))
     np.testing.assert_allclose(phase, -phase[::-1], atol=1e-12)
@@ -291,6 +349,37 @@ def test_pi_chirp_is_centered_and_tracks_the_complex_cr_power(shift: float) -> N
     np.testing.assert_allclose(abs(corrected.values), abs(pi.values), atol=1e-12)
 
 
+def test_disabling_cr_drag_overrides_the_characterization_beta(experiment: Any) -> None:
+    """Disabling CR DRAG preserves the separate cancel-tone coefficient."""
+    seed = experiment.calib_note.cr_params[_CR]
+    seed["cr_beta"] = 0.25
+    seed["cancel_beta"] = 0.125
+
+    result = calibrate_native_ecr(
+        experiment, _CR, zx45_duration=64, use_drag=False, plot=False
+    )
+
+    entry = result["native_ecr_calibration"]
+    assert entry["cr_beta"] == 0.0
+    assert entry["cancel_beta"] == 0.125
+    assert seed["cr_beta"] == 0.25
+    trial = experiment.measurement_service.calls[0].schedule
+    first_lobe = trial.get_sequence(_CR).get_flattened_waveforms()[0]
+    assert isinstance(first_lobe, FlatTop)
+    assert first_lobe.beta is None
+
+
+def test_cr_drag_requires_nonzero_detuning_before_acquisition(experiment: Any) -> None:
+    """Reject degenerate frequencies before either measurement stage."""
+    experiment.ctx.qubits[_TARGET].frequency = experiment.ctx.qubits[_CONTROL].frequency
+
+    with pytest.raises(ValueError, match="CR DRAG requires a finite, nonzero detuning"):
+        calibrate_native_ecr(experiment, _CR, stark_compensation=True, plot=False)
+
+    assert experiment.measurement_service.ramsey_calls == []
+    assert experiment.measurement_service.calls == []
+
+
 def test_zero_stark_shift_preserves_the_original_pi(experiment: Any) -> None:
     """Zero correction leaves the original calibrated samples exactly intact."""
     experiment.measurement_service.stark_shift = 0.0
@@ -298,7 +387,7 @@ def test_zero_stark_shift_preserves_the_original_pi(experiment: Any) -> None:
     result = calibrate_native_ecr(
         experiment,
         _CR,
-        duration=64,
+        zx45_duration=64,
         x180_overlap=8,
         stark_compensation=True,
         plot=False,
@@ -320,27 +409,76 @@ def test_playback_checks_the_shared_output(
     calibrate_native_ecr(
         experiment,
         _CR,
-        duration=64,
+        zx45_duration=64,
         x180_overlap=12,
         stark_compensation=stark_compensation,
         plot=False,
     )
-    experiment.pulse.x180 = lambda _: Rect(duration=24, amplitude=0.8)
+    experiment.calib_note.get_property(_NOTE_KEY, _CR)["x180_amplitude"] = 0.98
 
     with pytest.raises(ValueError, match="shared output"):
         native_ecr(experiment, _CR)
+
+
+def test_calibration_requires_a_control_drag_pi_pulse(experiment: Any) -> None:
+    """Reject missing DRAG π data before either measurement stage."""
+
+    def missing(target: str) -> None:
+        raise CalibrationMissingError(
+            "DRAG π pulse parameters are not stored.", target=target
+        )
+
+    experiment.pulse.get_drag_pi_pulse = missing
+    with pytest.raises(CalibrationMissingError, match="DRAG π pulse parameters"):
+        calibrate_native_ecr(experiment, _CR, stark_compensation=True, plot=False)
+
+    assert experiment.measurement_service.ramsey_calls == []
+    assert experiment.measurement_service.calls == []
+
+
+def test_saved_ecr_requires_the_saved_control_drag_parameters(experiment: Any) -> None:
+    """Request recalibration if a saved XI180 parameter is missing."""
+    calibrate_native_ecr(experiment, _CR, zx45_duration=64, plot=False)
+    experiment.calib_note.get_property(_NOTE_KEY, _CR).pop("x180_beta", None)
+
+    with pytest.raises(ValueError, match=r"x180_beta.*Recalibrate native ECR"):
+        native_ecr(experiment, _CR)
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_native_ecr_rejects_a_zero_amplitude_control_pi(
+    experiment: Any, rebuild: bool
+) -> None:
+    """Validate the XI180 amplitude both during calibration and when rebuilding."""
+    if rebuild:
+        calibrate_native_ecr(experiment, _CR, zx45_duration=64, plot=False)
+        experiment.calib_note.get_property(_NOTE_KEY, _CR)["x180_amplitude"] = 0.0
+        with pytest.raises(ValueError, match="control X180 has zero amplitude"):
+            native_ecr(experiment, _CR)
+    else:
+        experiment.pulse.get_drag_pi_pulse = lambda _: Drag(
+            duration=24, amplitude=0.0, beta=0.4
+        )
+        with pytest.raises(ValueError, match="control X180 has zero amplitude"):
+            calibrate_native_ecr(
+                experiment, _CR, zx45_duration=64, stark_compensation=True, plot=False
+            )
+        assert experiment.measurement_service.calls == []
+        assert experiment.measurement_service.ramsey_calls == []
 
 
 def test_uncorrected_calibration_respects_the_shared_output_limit(
     experiment: Any,
 ) -> None:
     """Reject an overlapping grid above the shared output limit before measurement."""
-    experiment.pulse.x180 = lambda _: Rect(duration=24, amplitude=0.8)
+    experiment.pulse.get_drag_pi_pulse = lambda _: Drag(
+        duration=24, amplitude=0.98, beta=0.1
+    )
     with pytest.raises(ValueError, match="CR amplitude limit"):
         calibrate_native_ecr(
             experiment,
             _CR,
-            duration=64,
+            zx45_duration=64,
             x180_overlap=12,
             amplitude_range=[0.4, 0.5],
             plot=False,
@@ -353,6 +491,7 @@ def test_uncorrected_calibration_respects_the_shared_output_limit(
 def test_low_contrast_stark_fit_never_reaches_amplitude_calibration(
     experiment: Any,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     plot: bool,
 ) -> None:
     """An unresolvable Ramsey result leaves existing calibration data intact."""
@@ -363,7 +502,7 @@ def test_low_contrast_stark_fit_never_reaches_amplitude_calibration(
     note.put_property(_NOTE_KEY, _CR, {"cr_amplitude": 0.3})
 
     result = calibrate_native_ecr(
-        experiment, _CR, duration=64, stark_compensation=True, plot=plot
+        experiment, _CR, zx45_duration=64, stark_compensation=True, plot=plot
     )
 
     assert result["success"] is False
@@ -371,10 +510,11 @@ def test_low_contrast_stark_fit_never_reaches_amplitude_calibration(
     assert "pulse_schedule" not in result
     assert experiment.measurement_service.calls == []
     assert note.get_property(_NOTE_KEY, _CR)["cr_amplitude"] == 0.3
-    assert result.figures is not None
-    assert set(result.figures) == {"xy", "contrast"}
-    assert result.figure is result.get_figure("contrast")
-    assert len(shown) == (2 if plot else 0)
+    assert result.figure is None
+    assert "xy" in result
+    assert "contrast" in result
+    assert shown == []
+    assert (str(result["message"]) in capsys.readouterr().out) is plot
 
 
 def test_stark_sweep_rejects_explicit_amplitudes_above_the_output_limit(
@@ -385,7 +525,7 @@ def test_stark_sweep_rejects_explicit_amplitudes_above_the_output_limit(
         calibrate_native_ecr(
             experiment,
             _CR,
-            duration=64,
+            zx45_duration=64,
             stark_compensation=True,
             max_amplitude=0.52,
             amplitude_range=np.linspace(0.43, 0.55, 15),
@@ -405,14 +545,17 @@ def test_stark_sweep_crosses_the_reference(experiment: Any, stop: float) -> None
     result = calibrate_native_ecr(
         experiment,
         _CR,
-        duration=64,
+        zx45_duration=64,
         stark_compensation=True,
         amplitude_range=np.linspace(0.40, stop, 21),
         plot=False,
     )
 
     (ramsey_points,) = sweeps.ramsey_calls
-    assert np.max(np.abs(ramsey_points[-1].values[_CR])) == pytest.approx(0.5)
+    samples = ramsey_points[-1].values[_CR]
+    active = samples[samples != 0]
+    # CR DRAG can make the ramp IQ magnitude larger than the flat-top amplitude.
+    assert abs(active[len(active) // 2]) == pytest.approx(0.5)
     assert result["success"] is True
     assert result["root"] == pytest.approx(0.54)
     assert result["expansion_count"] == int(stop <= 0.50)
@@ -427,43 +570,59 @@ def test_stark_ramsey_uses_the_output_limit_when_prediction_is_higher(
     result = calibrate_native_ecr(
         experiment,
         _CR,
-        duration=64,
+        zx45_duration=64,
         stark_compensation=True,
         max_amplitude=0.46,
         plot=False,
     )
 
     (ramsey_points,) = sweeps.ramsey_calls
-    assert np.max(np.abs(ramsey_points[-1].values[_CR])) == pytest.approx(0.46)
+    samples = ramsey_points[-1].values[_CR]
+    active = samples[samples != 0]
+    assert abs(active[len(active) // 2]) == pytest.approx(0.46)
     assert result["predicted_cr_amplitude"] == pytest.approx(0.5)
     assert result["amplitude_range"][-1] == pytest.approx(0.46)
     assert result["root"] == pytest.approx(0.43)
 
 
 def test_calibration_persists_a_rebuildable_ecr(experiment: Any) -> None:
-    """Calibration saves the fitted gate independently of the CR characterization."""
-    note = experiment.ctx.calib_note
+    """The calibrated gate is usable in memory and persists on explicit save."""
+    note = experiment.calib_note
     initial_cr = dict(note.cr_params[_CR])
     result = calibrate_native_ecr(
-        experiment, _CR, duration=64, x180_overlap=4, plot=False
+        experiment, _CR, zx45_duration=64, x180_overlap=4, plot=False
     )
     assert result["root"] == pytest.approx(0.5, abs=1e-8)
     assert note.cr_params[_CR] == initial_cr
+    assert not note.file_path.exists()
+    np.testing.assert_allclose(
+        native_ecr(experiment, _CR).values[_CR], result["pulse_schedule"].values[_CR]
+    )
 
+    experiment.calib_note.save()
     reloaded = CalibrationNote("chip", file_path=note.file_path)
     saved = reloaded.get_property(_NOTE_KEY, _CR, valid_days=14)
+    assert saved["stark_shift"] is None
+    assert saved["stark_shift_reference_amplitude"] is None
     assert saved["x180_overlap"] == 4.0
+    assert saved["x180_duration"] == 24.0
+    assert saved["x180_amplitude"] == 0.25
+    assert saved["x180_beta"] == 0.4
     assert saved["cancel_amplitude"] == pytest.approx(0.125, abs=1e-8)
     assert saved["rotary_amplitude"] == pytest.approx(
         9 * initial_cr["zx_rotation_rate"] * 0.5, abs=1e-8
     )
     reloaded.remove_cr_param(_CR)
+    experiment.calib_note = reloaded
     experiment.ctx.calib_note = reloaded
+    pi = experiment.pulse.get_drag_pi_pulse(_CONTROL)
+    updated_pi = Drag(duration=32, amplitude=0.32, beta=-0.1)
+    experiment.pulse.get_drag_pi_pulse = lambda _: updated_pi
+    experiment.pulse.x180 = lambda _: updated_pi
     rebuilt = native_ecr(experiment, _CR)
     assert rebuilt.duration == pytest.approx(144.0, abs=1e-9)
     dt = get_sampling_period()
     pi_start = round((64 - 4) / dt)
-    pi = experiment.pulse.x180(_CONTROL)
     np.testing.assert_allclose(
         rebuilt.values[_CONTROL][pi_start : pi_start + pi.length],
         pi.values,
@@ -507,7 +666,7 @@ def test_boundary_adds_only_new_sweep_points(
     result = calibrate_native_ecr(
         experiment,
         _CR,
-        duration=64,
+        zx45_duration=64,
         x180_overlap=4,
         amplitude_range=initial,
         store_params=False,
@@ -534,7 +693,7 @@ def test_default_duration_comes_from_cr_rotation_rate(experiment: Any) -> None:
 
     result = calibrate_native_ecr(experiment, _CR, plot=False, store_params=False)
 
-    assert result["native_ecr_calibration"]["duration"] == 80.0
+    assert result["native_ecr_calibration"]["zx45_duration"] == 80.0
     assert result["pulse_schedule"].duration == pytest.approx(184.0, abs=1e-9)
 
 
@@ -546,7 +705,7 @@ def test_default_sweep_stays_within_the_target_iq_limit(experiment: Any) -> None
     experiment.measurement_service.root = 0.46
 
     result = calibrate_native_ecr(
-        experiment, _CR, duration=64, store_params=False, plot=False
+        experiment, _CR, zx45_duration=64, store_params=False, plot=False
     )
 
     assert result["root"] == pytest.approx(0.46, abs=1e-7)
@@ -565,7 +724,7 @@ def test_upper_sweep_expansion_uses_available_headroom_between_grid_points(
     result = calibrate_native_ecr(
         experiment,
         _CR,
-        duration=64,
+        zx45_duration=64,
         amplitude_range=np.linspace(0.4, 0.51, 12),
         max_amplitude=0.518,
         store_params=False,
@@ -616,7 +775,7 @@ def test_calibration_reports_parameters_and_coherence_when_plotting(
     )
 
     result = calibrate_native_ecr(
-        experiment, _CR, duration=64, x180_overlap=4, plot=plot
+        experiment, _CR, zx45_duration=64, x180_overlap=4, plot=plot
     )
 
     report = capsys.readouterr().out
@@ -634,35 +793,88 @@ def test_calibration_reports_parameters_and_coherence_when_plotting(
     assert any(item["showarrow"] and "0.500000" in item["text"] for item in annotations)
 
 
+def test_stark_phase_is_displayed_once_before_the_amplitude_sweep(
+    experiment: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Display the Ramsey phase, amplitude fit, and final waveform in order."""
+    sweeps = experiment.measurement_service
+    shown: list[tuple[object, int]] = []
+    monkeypatch.setattr(
+        Figure, "show", lambda figure: shown.append((figure, len(sweeps.calls)))
+    )
+    monkeypatch.setattr(
+        PulseSchedule,
+        "plot",
+        lambda schedule, **_: shown.append((schedule, len(sweeps.calls))),
+    )
+
+    result = calibrate_native_ecr(
+        experiment, _CR, zx45_duration=64, stark_compensation=True
+    )
+
+    assert shown == [
+        (result.get_figure("stark_phase"), 0),
+        (result.figure, 6),
+        (result["pulse_schedule"], 6),
+    ]
+
+
+@pytest.mark.parametrize("plot", [True, False])
+def test_calibration_reports_progress_for_ramsey_and_each_sweep(
+    experiment: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    plot: bool,
+) -> None:
+    """Show the active sweep and completion count only when plotting is enabled."""
+    experiment.measurement_service.root = 0.525
+    monkeypatch.setattr(Figure, "show", lambda _: None)
+    monkeypatch.setattr(PulseSchedule, "plot", lambda _, **__: None)
+
+    result = calibrate_native_ecr(
+        experiment,
+        _CR,
+        zx45_duration=64,
+        stark_compensation=True,
+        amplitude_range=np.linspace(0.42, 0.50, 17),
+        plot=plot,
+    )
+
+    assert result["success"] is True
+    assert result["expansion_count"] == 1
+    output = capsys.readouterr().out
+    if plot:
+        assert "Stark Ramsey (Q0-Q1): measuring 52 sequences" in output
+        assert "Stark Ramsey (Q0-Q1): measurement complete" in output
+        assert (
+            "CR amplitude calibration (Q0-Q1), initial sweep: 0/6 sweeps complete"
+            in output
+        )
+        assert "measuring N=1, target=g" in output
+        assert (
+            "CR amplitude calibration (Q0-Q1), extension 1: 6/6 sweeps complete"
+            in output
+        )
+    else:
+        assert output == ""
+
+
 def test_plot_renderer_failure_keeps_a_successful_result(
     experiment: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A renderer failure preserves the returned and saved calibration."""
+    """A renderer failure preserves the returned and registered calibration."""
 
     def unavailable(figure: Figure) -> None:
         raise ValueError("Renderer unavailable")
 
     monkeypatch.setattr(Figure, "show", unavailable)
-    result = calibrate_native_ecr(experiment, _CR, duration=64)
+    result = calibrate_native_ecr(experiment, _CR, zx45_duration=64)
 
     assert result.figure is not None
     assert result["root"] == pytest.approx(0.5, abs=1e-8)
-    assert experiment.ctx.calib_note.file_path.is_file()
-
-
-def test_calibration_reports_disk_save_failure(
-    experiment: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A calibration that exists only in memory reports the persistence failure."""
-    note = experiment.ctx.calib_note
-    monkeypatch.setattr(note, "save", lambda: None)
-
-    with pytest.raises(OSError, match="could not be saved"):
-        calibrate_native_ecr(experiment, _CR, duration=64, plot=False)
-
-    assert note.get_property(_NOTE_KEY, _CR)["cr_amplitude"] == pytest.approx(
-        0.5, abs=1e-8
-    )
+    assert experiment.calib_note.get_property(_NOTE_KEY, _CR) is not None
+    assert not experiment.calib_note.file_path.exists()
 
 
 @pytest.mark.parametrize("flat", [False, True])
@@ -683,7 +895,7 @@ def test_unsuccessful_calibration_displays_measurements(
     result = calibrate_native_ecr(
         experiment,
         _CR,
-        duration=64,
+        zx45_duration=64,
         x180_overlap=4,
         plot=plot,
         amplitude_range=np.linspace(0.43, 0.50, 15),
@@ -706,5 +918,5 @@ def test_overlap_is_validated_before_acquisition(
 ) -> None:
     """Off-grid or oversized overlap fails before acquiring any sweep points."""
     with pytest.raises(ValueError, match="x180_overlap"):
-        calibrate_native_ecr(experiment, _CR, duration=64, x180_overlap=overlap)
+        calibrate_native_ecr(experiment, _CR, zx45_duration=64, x180_overlap=overlap)
     assert experiment.measurement_service.calls == []

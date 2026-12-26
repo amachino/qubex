@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from plotly.subplots import make_subplots
 from qxpulse.waveform import is_sampling_period_multiple
 from scipy.optimize import least_squares
 
@@ -19,10 +18,11 @@ from qubex.experiment.experiment_constants import (
     CALIBRATION_SHOTS,
     DEFAULT_INTERVAL,
 )
-from qubex.experiment.models import CalibrationNote, Result
+from qubex.experiment.models import Result
 from qubex.pulse import (
     Arbitrary,
     Blank,
+    Drag,
     FlatTop,
     PulseSchedule,
     VirtualZ,
@@ -62,7 +62,7 @@ _Side = Literal["lower", "upper"]
 class _PulseParams:
     """Pulse settings stored per directed CR pair in the calibration note."""
 
-    duration: float
+    zx45_duration: float
     ramptime: float
     x180_overlap: float
     cr_amplitude: float
@@ -92,7 +92,6 @@ class _StarkShift:
 
     shift_ghz: float
     reference_amplitude: float
-    stderr_ghz: float
 
     def frequency_shift(self, samples: _IQ) -> _Array:
         """Evaluate the shift in GHz from the complex CR envelope."""
@@ -100,31 +99,23 @@ class _StarkShift:
 
     def __post_init__(self) -> None:
         """Require physically usable reference data."""
-        if not all(
-            math.isfinite(value)
-            for value in (self.shift_ghz, self.reference_amplitude, self.stderr_ghz)
+        if not math.isfinite(self.shift_ghz) or not math.isfinite(
+            self.reference_amplitude
         ):
             raise ValueError("The Stark shift calibration must contain finite values.")
-        if self.reference_amplitude <= 0 or self.stderr_ghz < 0:
-            raise ValueError(
-                "The Stark reference amplitude must be positive and its error nonnegative."
-            )
+        if self.reference_amplitude <= 0:
+            raise ValueError("The Stark reference amplitude must be positive.")
 
     @classmethod
-    def from_entry(cls, entry: Mapping[str, object]) -> _StarkShift:
-        """Read the three fields used to store a Ramsey reference."""
-
-        def number(key: str) -> float:
-            value = entry.get(key)
-            if not isinstance(value, (int, float)):
-                raise TypeError(
-                    f"Invalid {key!r} in the native ECR Stark shift calibration."
-                )
-            return float(value)
-
-        return cls(
-            number("shift_ghz"), number("reference_amplitude"), number("stderr_ghz")
-        )
+    def from_values(cls, shift: object, reference_amplitude: object) -> _StarkShift:
+        """Read the numeric compensation inputs from a result or calibration note."""
+        if not isinstance(shift, (int, float)) or not isinstance(
+            reference_amplitude, (int, float)
+        ):
+            raise TypeError(
+                "The Stark shift and reference amplitude must both be numeric."
+            )
+        return cls(float(shift), float(reference_amplitude))
 
 
 def native_ecr(
@@ -137,7 +128,7 @@ def native_ecr(
     """
     Build the saved native ECR pulse schedule for a directed CR pair.
 
-    The current calibrated control X180 is used to reconstruct the gate.
+    Rebuild the control X180 from the DRAG parameters saved with the gate.
     By default, apply the Stark correction if it was saved with the gate.
     Pass `stark_compensation=False` for the uncompensated waveform or
     `True` to require a saved Stark reference.
@@ -149,19 +140,19 @@ def native_ecr(
     if saved is None:
         raise ValueError(f"No valid native ECR calibration for {cr_label!r}.")
     params, entry = saved
+    pi = _load_control_pi(cr_label, entry)
+    _validate_control_pi(exp, pi)
     if cr_amplitude is not None:
         params = params.at_amplitude(cr_amplitude)
-    reference = entry.get("stark_shift")
-    if stark_compensation is True and reference is None:
-        raise ValueError(f"No native ECR Stark reference for {cr_label!r}.")
     stark = None
-    if reference is not None and stark_compensation is not False:
-        if not isinstance(reference, dict):
-            raise ValueError(f"Invalid native ECR Stark reference for {cr_label!r}.")
-        stark = _StarkShift.from_entry(reference)
-    schedule = _build_native_ecr(
-        cr_label, pair, _control_pi(exp, pair[0]), params, stark
-    )
+    if stark_compensation is not False:
+        shift = entry.get("stark_shift")
+        reference_amplitude = entry.get("stark_shift_reference_amplitude")
+        if shift is not None or reference_amplitude is not None:
+            stark = _StarkShift.from_values(shift, reference_amplitude)
+        elif stark_compensation is True:
+            raise ValueError(f"No native ECR Stark reference for {cr_label!r}.")
+    schedule = _build_native_ecr(cr_label, pair, pi, params, stark)
     if _drive_peak(schedule, cr_label, pair[1]) > 1.0 + 1e-12:
         raise ValueError(
             f"Native ECR waveform for {cr_label!r} exceeds the pulse amplitude limit."
@@ -194,14 +185,15 @@ def measure_cr_stark_shift(
     The optional `cr_amplitude` changes the CR and target drives proportionally.
     `flattop_lengths` defaults to 0–96 ns in 8 ns steps. The result contains
     the signed shift and its standard error in GHz, the reference amplitude,
-    and figures for the quadratures, contrast, and phase.
+    and the phase figure. The measured quadratures and contrast are also
+    available in the result.
 
     Use smaller flat-top steps if the phase can advance by half a turn per
     step. A single uniformly spaced sweep cannot detect every frequency alias.
 
     The `success` flag indicates whether the fit was accepted. A rejected
-    fit includes a `message` and the available measurement figures. `plot`
-    controls interactive display; the figures are always in the result.
+    fit includes a `message`. `plot` controls the measurement status display
+    and the phase figure when available; the result retains the figure.
     """
     pair = exp.ctx.cr_pair(cr_label)
     saved = _load_params(exp, cr_label)
@@ -210,7 +202,7 @@ def measure_cr_stark_shift(
             exp,
             cr_label,
             pair[1],
-            duration=None,
+            zx45_duration=None,
             x180_overlap=0.0,
             rotary_multiple=_ROTARY_MULTIPLE,
         )
@@ -228,6 +220,7 @@ def measure_cr_stark_shift(
         flattop_lengths=flattop_lengths,
         n_shots=n_shots,
         shot_interval=shot_interval,
+        show_progress=plot,
     )
     return _finish_result(result, plot=plot)
 
@@ -236,10 +229,11 @@ def calibrate_native_ecr(
     exp: Experiment,
     cr_label: str,
     *,
-    duration: float | None = None,
+    zx45_duration: float | None = None,
     x180_overlap: float = 0.0,
     amplitude_range: ArrayLike | None = None,
     rotary_multiple: float = _ROTARY_MULTIPLE,
+    use_drag: bool = True,
     adiabatic_safe_factor: float = 0.75,
     max_amplitude: float = 1.0,
     max_expansions: int = 2,
@@ -257,10 +251,10 @@ def calibrate_native_ecr(
     ----------
     exp
         Experiment with CR characterization from `obtain_cr_params` and
-        calibrated single-qubit pulses.
+        a calibrated standard DRAG X180 on the control qubit.
     cr_label
         Registered directed CR target.
-    duration
+    zx45_duration
         Duration of one CR lobe in ns. Defaults to an estimate based on the CR
         characterization.
     x180_overlap
@@ -270,6 +264,10 @@ def calibrate_native_ecr(
         predicted amplitude.
     rotary_multiple
         Rotary drive rate relative to the characterized ZX rate.
+    use_drag
+        Compute the CR DRAG coefficient from the control–target detuning
+        before measurement. Defaults to True. When False, use zero CR beta.
+        The cancel-tone beta comes from the CR characterization in either case.
     adiabatic_safe_factor
         Fraction of the qubit detuning used to limit the CR drive rate.
     max_amplitude
@@ -290,10 +288,12 @@ def calibrate_native_ecr(
     stark_flattop_lengths
         Optional CR flat-top sweep in ns for the Stark Ramsey measurement.
     store_params
-        Update the experiment's calibration note and save it to disk on success.
+        Register the parameters in the experiment's in-memory calibration note
+        on success. Call `exp.calib_note.save()` to persist them to disk.
     plot
-        Display fit diagnostics and, on success, the calibrated parameters,
-        available coherence estimate, and final pulse waveform.
+        Display measurement status and the Stark Ramsey phase before the
+        amplitude sweep, when available. Then display the amplitude fit and,
+        on success, the calibrated parameters, coherence estimate, and waveform.
 
     Returns
     -------
@@ -302,15 +302,15 @@ def calibrate_native_ecr(
         `success=True` and includes the fitted amplitude and pulse schedule.
         A rejected fit has `success=False` and includes a `message`.
 
-    Raises
-    ------
-    OSError
-        If the calibration cannot be verified on disk after saving.
-
     Notes
     -----
     Run this calibration with the CR characterization entry produced by
     `obtain_cr_params`. The ZX90 gate calibration also writes to that entry.
+    The native ECR entry stores the duration of one CR lobe as `zx45_duration`
+    in ns. It stores `stark_shift` in GHz and `stark_shift_reference_amplitude`
+    as a normalized CR amplitude. The Ramsey result retains the standard error.
+    The entry also stores the control X180's duration, amplitude, and beta
+    before Stark compensation so the gate can be rebuilt after X180 recalibration.
     """
     if not math.isfinite(adiabatic_safe_factor) or adiabatic_safe_factor <= 0:
         raise ValueError("adiabatic_safe_factor must be finite and positive.")
@@ -325,18 +325,30 @@ def calibrate_native_ecr(
 
     pair = exp.ctx.cr_pair(cr_label)
     control, target = pair
-    pi = _control_pi(exp, control)
+    detuning = exp.ctx.qubits[control].frequency - exp.ctx.qubits[target].frequency
+    cr_beta = 0.0
+    if use_drag:
+        angular_detuning = math.tau * detuning
+        if not math.isfinite(angular_detuning) or angular_detuning == 0.0:
+            raise ValueError(
+                "CR DRAG requires a finite, nonzero detuning between the qubits."
+            )
+        cr_beta = -1.0 / angular_detuning
+    pi = exp.pulse.get_drag_pi_pulse(control)
+    if not isinstance(pi, Drag):
+        raise TypeError("The control X180 must be a standard DRAG pulse.")
+    _validate_control_pi(exp, pi)
     params, predicted = _initial_params(
         exp,
         cr_label,
         target,
-        duration=duration,
+        zx45_duration=zx45_duration,
         x180_overlap=x180_overlap,
         rotary_multiple=rotary_multiple,
+        cr_beta=cr_beta,
     )
-    detuning = abs(exp.ctx.qubits[control].frequency - exp.ctx.qubits[target].frequency)
     adiabatic_limit = exp.pulse.calc_control_amplitude(
-        control, adiabatic_safe_factor * detuning
+        control, adiabatic_safe_factor * abs(detuning)
     )
     if not math.isfinite(adiabatic_limit) or adiabatic_limit <= 0:
         raise ValueError("The CR amplitude limit must be finite and positive.")
@@ -368,12 +380,20 @@ def calibrate_native_ecr(
             flattop_lengths=stark_flattop_lengths,
             n_shots=n_shots,
             shot_interval=shot_interval,
+            show_progress=plot,
         )
+        _finish_result(ramsey, plot=plot)
         if not ramsey["success"]:
-            return _finish_result(ramsey, plot=plot)
-        stark = _StarkShift.from_entry(ramsey.data)
+            return ramsey
+        stark = _StarkShift.from_values(
+            ramsey["shift_ghz"], ramsey["reference_amplitude"]
+        )
 
-    def measure(amplitudes: _Array) -> _Array:
+    def measure(amplitudes: _Array, expansion: int) -> _Array:
+        status = None
+        if plot:
+            stage = f"extension {expansion}" if expansion else "initial sweep"
+            status = f"CR amplitude calibration ({cr_label}), {stage}"
         return _measure_signals(
             exp,
             cr_label,
@@ -384,6 +404,7 @@ def calibrate_native_ecr(
             n_shots=n_shots,
             shot_interval=shot_interval,
             stark=stark,
+            status=status,
         )
 
     sweep = _sweep_amplitudes(
@@ -425,23 +446,16 @@ def calibrate_native_ecr(
     entry = {
         "target": cr_label,
         **asdict(calibrated),
-        "stark_shift": None if stark is None else asdict(stark),
+        "x180_duration": pi.duration,
+        "x180_amplitude": pi.amplitude,
+        "x180_beta": pi.beta,
+        "stark_shift": None if stark is None else stark.shift_ghz,
+        "stark_shift_reference_amplitude": (
+            None if stark is None else stark.reference_amplitude
+        ),
     }
     if store_params:
-        _save_calibration(exp.ctx.calib_note, cr_label, entry)
-    if stark is not None:
-        plain = _build_native_ecr(cr_label, pair, pi, calibrated)
-        dt = pi.sampling_period
-        figures["stark_compensation"] = _compensation_figure(
-            plain,
-            schedule,
-            cr_label,
-            control,
-            stark,
-            round((params.duration - params.x180_overlap) / dt),
-            pi.length,
-            dt,
-        )
+        exp.calib_note.put_property(_NOTE_KEY, cr_label, entry)
     data.update(
         success=True,
         native_ecr_calibration=entry,
@@ -471,7 +485,7 @@ def _print_calibrated_parameters(
     """Report the calibrated waveform and its coherence-limited fidelity."""
     print("Calibrated CR parameters:")
     for label, value in (
-        ("CR duration", params.duration),
+        ("CR duration", params.zx45_duration),
         ("CR ramptime", params.ramptime),
         ("X180 overlap", params.x180_overlap),
     ):
@@ -524,9 +538,33 @@ def _compensate_pi(pi: Waveform, cr_window: _IQ, reference: _StarkShift) -> Wave
     return Arbitrary(pi.values * np.exp(1j * phase), sampling_period=dt)
 
 
-def _control_pi(exp: Experiment, control: str) -> Waveform:
-    """Resolve the calibrated control X180 on the experiment's pulse grid."""
-    pulse = exp.pulse.x180(control)
+def _load_control_pi(cr_label: str, entry: Mapping[str, object]) -> Drag:
+    """Rebuild the standard DRAG pulse recorded with the native ECR."""
+    values = {}
+    for name in ("duration", "amplitude", "beta"):
+        key = f"x180_{name}"
+        value = entry.get(key)
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(
+                f"Native ECR calibration for {cr_label!r} has missing or invalid {key}. "
+                "Recalibrate native ECR."
+            )
+        values[name] = float(value)
+    return Drag(
+        duration=values["duration"], amplitude=values["amplitude"], beta=values["beta"]
+    )
+
+
+def _validate_control_pi(exp: Experiment, pulse: Drag) -> None:
+    """Check that the X180 is reproducible and fits the pulse grid and limits."""
+    if pulse.type not in (None, "Gaussian") or (
+        pulse.scale,
+        pulse.phase,
+        pulse.detuning,
+    ) != (1.0, 0.0, 0.0):
+        raise ValueError(
+            "The control X180 must use the standard Gaussian DRAG shape and modifiers."
+        )
     dt = get_sampling_period()
     if not all(
         math.isclose(period, dt, rel_tol=0.0, abs_tol=1e-9)
@@ -538,9 +576,11 @@ def _control_pi(exp: Experiment, control: str) -> Waveform:
     samples = pulse.values
     if samples.size == 0 or not np.all(np.isfinite(samples)):
         raise ValueError("The control X180 must contain finite pulse samples.")
-    if np.max(np.abs(samples)) > 1.0 + 1e-12:
+    peak = np.max(np.abs(samples))
+    if peak == 0.0:
+        raise ValueError("The control X180 has zero amplitude.")
+    if peak > 1.0 + 1e-12:
         raise ValueError("The control X180 exceeds the pulse amplitude limit of one.")
-    return pulse
 
 
 def _build_native_ecr(
@@ -553,7 +593,7 @@ def _build_native_ecr(
     """Place the control X180 symmetrically across the two CR lobes."""
     control, target = pair
     dt = pi.sampling_period
-    duration, ramp, overlap = params.duration, params.ramptime, params.x180_overlap
+    duration, ramp, overlap = params.zx45_duration, params.ramptime, params.x180_overlap
     if (
         not math.isfinite(duration)
         or duration <= 0
@@ -599,12 +639,14 @@ def _cr_lobes(params: _PulseParams, duration: float) -> tuple[Waveform, Waveform
         params.cancel_amplitude * np.exp(1j * params.cancel_phase)
         + params.rotary_amplitude
     )
+    # The sampled envelope is constant without ramps, even for a one-sample lobe.
+    has_ramps = params.ramptime > 0.0
     cr_waveform = FlatTop(
         duration=duration,
         tau=params.ramptime,
         amplitude=params.cr_amplitude,
         phase=params.cr_phase,
-        beta=params.cr_beta or None,
+        beta=(params.cr_beta or None) if has_ramps else None,
         type="RaisedCosine",
     )
     target_waveform = FlatTop(
@@ -612,7 +654,7 @@ def _cr_lobes(params: _PulseParams, duration: float) -> tuple[Waveform, Waveform
         tau=params.ramptime,
         amplitude=float(abs(cancel)),
         phase=float(np.angle(cancel)),
-        beta=params.cancel_beta or None,
+        beta=(params.cancel_beta or None) if has_ramps else None,
         type="RaisedCosine",
     )
     return cr_waveform, target_waveform
@@ -693,25 +735,6 @@ def _fit_ramsey(lengths: _Array, xy: _Array, amplitude: float) -> Result:
     """Average the two complex Bloch signals and fit the signed physical shift."""
     signal = np.mean(xy[:, 0] + 1j * xy[:, 1], axis=0)
     contrast = np.abs(signal)
-    xy_figure = make_figure()
-    for index, state in enumerate(("g", "e")):
-        for axis_index, axis in enumerate(("X", "Y")):
-            xy_figure.add_scatter(
-                x=lengths, y=xy[index, axis_index], name=f"{axis} ({state})"
-            )
-    xy_figure.update_layout(
-        title="Control XY Ramsey",
-        xaxis_title="CR flat-top length (ns)",
-        yaxis_title="Bloch component",
-    )
-    contrast_figure = make_figure()
-    contrast_figure.add_scatter(x=lengths, y=contrast, name="Averaged contrast")
-    contrast_figure.update_layout(
-        title="CR Ramsey contrast",
-        xaxis_title="CR flat-top length (ns)",
-        yaxis_title="|Mean complex signal|",
-    )
-    figures = {"xy": xy_figure, "contrast": contrast_figure}
     data: dict[str, object] = {
         "reference_amplitude": amplitude,
         "flattop_lengths": lengths,
@@ -722,18 +745,13 @@ def _fit_ramsey(lengths: _Array, xy: _Array, amplitude: float) -> Result:
 
     if not np.all(np.isfinite(signal)) or np.min(contrast) < _MIN_RAMSEY_CONTRAST:
         return _rejected_result(
-            data,
-            "The averaged CR Ramsey signal has insufficient contrast.",
-            contrast_figure,
-            figures,
+            data, "The averaged CR Ramsey signal has insufficient contrast."
         )
     steps = np.angle(signal[1:] * signal[:-1].conj())
     if np.any(np.abs(steps) >= np.pi - _RAMSEY_PHASE_MARGIN):
         return _rejected_result(
             data,
             "CR Ramsey phase steps approach the unwrap limit. Use shorter steps.",
-            contrast_figure,
-            figures,
         )
 
     bloch_phase = np.unwrap(np.angle(signal))
@@ -745,14 +763,20 @@ def _fit_ramsey(lengths: _Array, xy: _Array, amplitude: float) -> Result:
     fitted = slope * centered_lengths + phase_mean
     residuals = phase - fitted
     phase_figure = make_figure()
-    phase_figure.add_scatter(x=lengths, y=phase, mode="markers", name="Unwrapped")
-    phase_figure.add_scatter(x=lengths, y=fitted, name="Linear fit")
+    phase_figure.add_scatter(x=lengths, y=fitted, mode="lines", name="Linear fit")
+    phase_figure.add_scatter(
+        x=lengths,
+        y=phase,
+        mode="markers",
+        name="Unwrapped",
+        marker={"size": 8, "line": {"color": "white", "width": 1}},
+    )
     phase_figure.update_layout(
         title="CR Ramsey phase in the drive convention",
         xaxis_title="CR flat-top length (ns)",
         yaxis_title="Phase (rad)",
     )
-    figures["phase"] = phase_figure
+    figures = {"phase": phase_figure}
     data.update(bloch_phase=bloch_phase, phase=phase, fitted_phase=fitted)
     if np.max(np.abs(residuals)) > _RAMSEY_PHASE_MARGIN:
         return _rejected_result(
@@ -764,12 +788,26 @@ def _fit_ramsey(lengths: _Array, xy: _Array, amplitude: float) -> Result:
     slope_variance = float(residuals @ residuals) / (
         (lengths.size - 2) * length_sum_squares
     )
-    reference = _StarkShift(
-        slope / math.tau, amplitude, math.sqrt(slope_variance) / math.tau
+    reference = _StarkShift(slope / math.tau, amplitude)
+    stderr = math.sqrt(slope_variance) / math.tau
+    if not math.isfinite(stderr):
+        return _rejected_result(
+            data,
+            "The CR Ramsey fit has a nonfinite standard error.",
+            phase_figure,
+            figures,
+        )
+    phase_figure.update_layout(
+        title=(
+            "CR Ramsey phase in the drive convention"
+            f"<br><sup>Reference CR amplitude = {amplitude:.6f}"
+            f" · Stark shift = {1e3 * reference.shift_ghz:+.2f} ± {1e3 * stderr:.2f} MHz</sup>"
+        ),
+        margin={"t": 100},
     )
 
     return Result(
-        data={**data, **asdict(reference), "success": True},
+        data={**data, **asdict(reference), "stderr_ghz": stderr, "success": True},
         figure=phase_figure,
         figures=figures,
     )
@@ -785,6 +823,7 @@ def _measure_stark(
     flattop_lengths: ArrayLike | None,
     n_shots: int,
     shot_interval: float,
+    show_progress: bool,
 ) -> Result:
     """Acquire both XY quadratures with a fixed Ramsey window and control-only readout."""
     dt = get_sampling_period()
@@ -868,10 +907,16 @@ def _measure_stark(
         return schedule
 
     exp.ctx.reset_awg_and_capunits(qubits={control, target})
+    sweep_values = np.arange(4 * len(lengths))
+    if show_progress:
+        print(
+            f"Stark Ramsey ({cr_label}): measuring {sweep_values.size} sequences",
+            flush=True,
+        )
     sweep = get_shared_async_bridge(key="experiment").run_without_timeout(
         lambda: exp.measurement_service.run_sweep_measurement(
             sequence,
-            sweep_values=np.arange(4 * len(lengths)),
+            sweep_values=sweep_values,
             n_shots=n_shots,
             shot_interval=shot_interval,
             shot_averaging=True,
@@ -880,6 +925,8 @@ def _measure_stark(
             final_measurement=False,
         )
     )
+    if show_progress:
+        print(f"Stark Ramsey ({cr_label}): measurement complete", flush=True)
     iq = []
     for point in sweep.results:
         captures = point.data.get(control) or point.data.get(read_label)
@@ -899,9 +946,10 @@ def _initial_params(
     cr_label: str,
     target: str,
     *,
-    duration: float | None,
+    zx45_duration: float | None,
     x180_overlap: float,
     rotary_multiple: float,
+    cr_beta: float | None = None,
 ) -> tuple[_PulseParams, float]:
     """Use the CR characterization to seed the native gate and amplitude sweep."""
     cr = exp.ctx.calib_note.get_cr_param(
@@ -918,22 +966,22 @@ def _initial_params(
         )
     if not math.isfinite(ramp) or ramp < 0:
         raise ValueError("The CR ramp time must be finite and nonnegative.")
-    if duration is None:
+    if zx45_duration is None:
         dt = get_sampling_period()
         unit = _DURATION_UNIT if is_sampling_period_multiple(_DURATION_UNIT, dt) else dt
         estimate = max(2 * ramp, ramp + 1 / (8 * amplitude * rate))
-        duration = math.ceil(estimate / unit) * unit
-    if not math.isfinite(duration) or duration <= ramp:
+        zx45_duration = math.ceil(estimate / unit) * unit
+    if not math.isfinite(zx45_duration) or zx45_duration <= ramp:
         raise ValueError("The CR lobe duration must exceed the ramp time.")
     if not math.isfinite(rotary_multiple) or rotary_multiple < 0:
         raise ValueError("rotary_multiple must be finite and nonnegative.")
     params = _PulseParams(
-        duration=duration,
+        zx45_duration=zx45_duration,
         ramptime=ramp,
         x180_overlap=x180_overlap,
         cr_amplitude=amplitude,
         cr_phase=cr["cr_phase"],
-        cr_beta=cr["cr_beta"],
+        cr_beta=cr["cr_beta"] if cr_beta is None else cr_beta,
         cancel_amplitude=cr["cancel_amplitude"],
         cancel_phase=cr["cancel_phase"],
         cancel_beta=cr["cancel_beta"],
@@ -941,7 +989,7 @@ def _initial_params(
             target, amplitude * rate * rotary_multiple
         ),
     )
-    return params, 1 / (8 * rate * (duration - ramp))
+    return params, 1 / (8 * rate * (zx45_duration - ramp))
 
 
 def _initial_sweep(
@@ -951,7 +999,7 @@ def _initial_sweep(
     if amplitude_range is None:
         if center > limit:
             raise ValueError(
-                "The predicted CR amplitude exceeds the sweep limit. Increase duration."
+                "The predicted CR amplitude exceeds the sweep limit. Increase zx45_duration."
             )
         span = center * _SWEEP_FRACTION
         upper = min(center + span, limit)
@@ -984,6 +1032,7 @@ def _measure_signals(
     n_shots: int,
     shot_interval: float,
     stark: _StarkShift | None,
+    status: str | None,
 ) -> _Array:
     """Measure the half-difference of the target Z for each repetition count."""
     control, target = pair
@@ -1000,25 +1049,43 @@ def _measure_signals(
         return unit
 
     signals = []
-    for repetition in _REPETITIONS:
-        responses = []
-        for state in ("0", "1"):
-            measured = exp.measurement_service.sweep_parameter(
-                sequence,
-                sweep_range=amplitudes,
-                repetitions=repetition,
-                initial_states={control: "0", target: state},
-                n_shots=n_shots,
-                shot_interval=shot_interval,
-                plot=False,
-            )
-            response = np.asarray(measured.data[target].normalized, dtype=float)
-            if response.shape != amplitudes.shape or not np.all(np.isfinite(response)):
-                raise ValueError(
-                    "The Z sweep must produce one finite measurement per amplitude."
+    completed = 0
+    total = 2 * len(_REPETITIONS)
+    status_width = 0
+    try:
+        for repetition in _REPETITIONS:
+            responses = []
+            for state, state_label in (("0", "g"), ("1", "e")):
+                if status is not None:
+                    line = (
+                        f"{status}: {completed}/{total} sweeps complete"
+                        f" · measuring N={repetition}, target={state_label}"
+                    )
+                    status_width = max(status_width, len(line))
+                    print(f"\r{line:<{status_width}}", end="", flush=True)
+                measured = exp.measurement_service.sweep_parameter(
+                    sequence,
+                    sweep_range=amplitudes,
+                    repetitions=repetition,
+                    initial_states={control: "0", target: state},
+                    n_shots=n_shots,
+                    shot_interval=shot_interval,
+                    plot=False,
                 )
-            responses.append(response)
-        signals.append((responses[0] - responses[1]) / 2)
+                response = np.asarray(measured.data[target].normalized, dtype=float)
+                if response.shape != amplitudes.shape or not np.all(
+                    np.isfinite(response)
+                ):
+                    raise ValueError(
+                        "The Z sweep must produce one finite measurement per amplitude."
+                    )
+                responses.append(response)
+                completed += 1
+            signals.append((responses[0] - responses[1]) / 2)
+    finally:
+        if status is not None:
+            summary = f"{status}: {completed}/{total} sweeps complete"
+            print(f"\r{summary:<{status_width}}", flush=True)
     return np.asarray(signals)
 
 
@@ -1105,7 +1172,7 @@ def _extra_points(amplitudes: _Array, side: _Side, limit: float) -> _Array:
 
 
 def _sweep_amplitudes(
-    measure: Callable[[_Array], _Array],
+    measure: Callable[[_Array, int], _Array],
     amplitudes: _Array,
     *,
     predicted: float,
@@ -1113,7 +1180,7 @@ def _sweep_amplitudes(
     max_expansions: int,
 ) -> _AmplitudeSweep:
     """Refine the fit at a boundary using only new amplitudes."""
-    signals = measure(amplitudes)
+    signals = measure(amplitudes, 0)
     expansions = 0
     while True:
         try:
@@ -1138,7 +1205,7 @@ def _sweep_amplitudes(
             message = f"The fitted amplitude remains on the {fit.boundary} sweep boundary ({reason})."
             return _AmplitudeSweep(amplitudes, signals, expansions, fit, message)
         try:
-            measured = measure(extra)
+            measured = measure(extra, expansions + 1)
         except ValueError as exc:
             return _AmplitudeSweep(amplitudes, signals, expansions, fit, str(exc))
         amplitudes = np.concatenate((amplitudes, extra))
@@ -1180,74 +1247,17 @@ def _calibration_figure(
     return figure
 
 
-def _compensation_figure(
-    plain: PulseSchedule,
-    corrected: PulseSchedule,
-    cr_label: str,
-    control: str,
-    reference: _StarkShift,
-    pi_start: int,
-    pi_length: int,
-    dt: float,
-) -> Figure:
-    """Compare CR and ge IQ and their frequency offsets from the carrier."""
-    cr = plain.get_sampled_sequence(cr_label)
-    ge = plain.get_sampled_sequence(control)
-    compensated = corrected.get_sampled_sequence(control)
-    times = (np.arange(cr.size) + 0.5) * dt
-    figure = make_subplots(
-        rows=3,
-        cols=1,
-        shared_xaxes=True,
-        subplot_titles=(
-            "CR I/Q, both settings",
-            "Control ge I/Q",
-            "Instantaneous frequency offset",
-        ),
-    )
-    for name, iq, row in (
-        ("CR", cr, 1),
-        ("ge", ge, 2),
-        ("ge compensated", compensated, 2),
-    ):
-        for component, values in (("I", iq.real), ("Q", iq.imag)):
-            figure.add_scatter(
-                x=times, y=values, name=f"{name} {component}", row=row, col=1
-            )
-        product = iq[1:] * iq[:-1].conj()
-        frequency = -1e3 * np.angle(product) / (2 * np.pi * dt)
-        frequency[np.abs(product) <= 1e-16] = np.nan
-        figure.add_scatter(
-            x=(times[1:] + times[:-1]) / 2,
-            y=frequency,
-            name=f"{name} frequency",
-            row=3,
-            col=1,
-        )
-    window = slice(pi_start, pi_start + pi_length)
-    figure.add_scatter(
-        x=times[window],
-        y=1e3 * reference.frequency_shift(cr[window]),
-        name="Predicted Stark shift",
-        row=3,
-        col=1,
-    )
-    figure.update_yaxes(title_text="MHz", row=3, col=1)
-    figure.update_xaxes(title_text="Time (ns)", row=3, col=1)
-    figure.update_layout(height=780)
-    return figure
-
-
 def _rejected_result(
     data: Mapping[str, object],
     message: str,
-    figure: Figure,
-    figures: Mapping[str, Figure] | None,
+    figure: Figure | None = None,
+    figures: Mapping[str, Figure] | None = None,
 ) -> Result:
     """Keep measurements and mark the primary diagnostic with the failure reason."""
-    figure.add_annotation(
-        text=message, xref="paper", yref="paper", x=0, y=1.05, showarrow=False
-    )
+    if figure is not None:
+        figure.add_annotation(
+            text=message, xref="paper", yref="paper", x=0, y=1.05, showarrow=False
+        )
     return Result(
         data={**data, "success": False, "message": message},
         figure=figure,
@@ -1256,13 +1266,12 @@ def _rejected_result(
 
 
 def _finish_result(result: Result, *, plot: bool) -> Result:
-    """Display each requested diagnostic once and retain all figures."""
+    """Display the current stage's primary figure or its failure message."""
     if plot:
         if result.figure is not None:
             _show_figure(result.figure)
-        for diagnostic in (result.figures or {}).values():
-            if diagnostic is not result.figure:
-                _show_figure(diagnostic)
+        elif message := result.get("message"):
+            print(message, flush=True)
     return result
 
 
@@ -1272,18 +1281,3 @@ def _show_figure(figure: Figure) -> None:
         figure.show()
     except Exception:
         logger.warning("Could not display the native ECR figure.", exc_info=True)
-
-
-def _save_calibration(
-    note: CalibrationNote, cr_label: str, entry: dict[str, object]
-) -> None:
-    """Update the note and confirm its save produced the calibration on disk."""
-    note.put_property(_NOTE_KEY, cr_label, entry)
-    note.save()
-    saved = CalibrationNote(note.chip_id, file_path=note.file_path).get_property(
-        _NOTE_KEY, cr_label
-    )
-    if saved is None or any(saved.get(key) != value for key, value in entry.items()):
-        raise OSError(
-            f"Native ECR calibration for {cr_label!r} could not be saved to {note.file_path}."
-        )
