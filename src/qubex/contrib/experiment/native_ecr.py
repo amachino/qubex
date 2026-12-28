@@ -231,7 +231,7 @@ def calibrate_native_ecr(
     *,
     zx45_duration: float | None = None,
     cr_ramptime: float = 16.0,
-    x180_overlap: float = 0.0,
+    x180_overlap: float = 8.0,
     amplitude_range: ArrayLike | None = None,
     rotary_multiple: float = _ROTARY_MULTIPLE,
     use_cr_drag: bool = True,
@@ -241,7 +241,7 @@ def calibrate_native_ecr(
     max_duration_adjustments: int = 1,
     n_shots: int = CALIBRATION_SHOTS,
     shot_interval: float = DEFAULT_INTERVAL,
-    stark_compensation: bool = False,
+    stark_compensation: bool = True,
     stark_flattop_lengths: ArrayLike | None = None,
     store_params: bool = True,
     plot: bool = True,
@@ -253,7 +253,8 @@ def calibrate_native_ecr(
     ----------
     exp
         Experiment with CR characterization from `obtain_cr_params` and
-        a calibrated standard DRAG X180 on the control qubit.
+        a calibrated standard DRAG X180 on the control qubit. Stark Ramsey
+        also requires control-qubit Rabi parameters for IQ normalization.
     cr_label
         Registered directed CR target.
     zx45_duration
@@ -263,6 +264,8 @@ def calibrate_native_ecr(
         For Stark Ramsey, the two ramps together must span a whole number of samples.
     x180_overlap
         Overlap in ns between the control X180 and each adjacent CR lobe.
+        Defaults to 8.0. The overlap must be on the sampling grid and fit
+        within half of X180. The automatically chosen lobe includes room for it.
     amplitude_range
         Optional fixed amplitude grid for each attempt. Defaults to 17 points
         around the amplitude estimate for that attempt.
@@ -291,7 +294,7 @@ def calibrate_native_ecr(
     stark_compensation
         Measure the Stark shift at the estimated CR amplitude or the output
         limit, whichever is lower. The amplitude sweep can extend above the
-        Ramsey reference up to the output limit. Disabled by default.
+        Ramsey reference up to the output limit. Enabled by default.
     stark_flattop_lengths
         Optional CR flat-top sweep in ns for the Stark Ramsey measurement.
     store_params
@@ -896,9 +899,12 @@ def _measure_stark(
     ramp_duration = 2 * params.ramptime
     if not is_sampling_period_multiple(ramp_duration, dt):
         raise ValueError("The total CR ramp duration must be on the Stark Ramsey grid.")
+    control, target = pair
+    rabi = exp.pulse.rabi_params.get(control)
+    if rabi is None:
+        raise ValueError(f"Rabi parameters for {control} are not stored.")
     window = float(lengths[-1] + ramp_duration)
     tones = [_cr_lobes(params, float(length + ramp_duration)) for length in lengths]
-    control, target = pair
     shared_output = (
         exp.ctx.targets[cr_label].channel.port.id
         == exp.ctx.targets[target].channel.port.id
@@ -926,7 +932,6 @@ def _measure_stark(
     analysis = (x90.shifted(-np.pi / 2), x90)
     target_states = (Blank(target_pi.duration), target_pi)
     word = profile.word_duration_ns if profile.enforce_word_alignment else None
-    rabi = exp.pulse.rabi_params[control]
 
     def sequence(index: int) -> PulseSchedule:
         length_index, branch = divmod(int(index), 4)
@@ -1017,10 +1022,14 @@ def _initial_params(
     if not math.isfinite(ramp) or ramp < 0:
         raise ValueError("The CR ramp time must be finite and nonnegative.")
     if zx45_duration is None:
+        if not math.isfinite(x180_overlap):
+            raise ValueError("x180_overlap must be finite.")
         dt = get_sampling_period()
         estimate_amplitude = amplitude if target_amplitude is None else target_amplitude
         estimate = max(
-            2 * ramp, ramp + duration_buffer / (8 * estimate_amplitude * rate)
+            2 * ramp,
+            x180_overlap,
+            ramp + duration_buffer / (8 * estimate_amplitude * rate),
         )
         zx45_duration = math.ceil(estimate / dt - 1e-9) * dt
     if not math.isfinite(zx45_duration) or zx45_duration <= ramp:

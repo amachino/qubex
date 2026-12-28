@@ -179,7 +179,13 @@ def test_stark_ramsey_resolves_the_physical_frequency_sign(
 ) -> None:
     """Control-only XY Ramsey keeps the interval fixed and recovers either Stark sign."""
     calibrate_native_ecr(
-        experiment, _CR, zx45_duration=64, cr_ramptime=8, x180_overlap=4, plot=False
+        experiment,
+        _CR,
+        zx45_duration=64,
+        cr_ramptime=8,
+        x180_overlap=4,
+        stark_compensation=False,
+        plot=False,
     )
     experiment.measurement_service.stark_shift = shift
     result = measure_cr_stark_shift(experiment, _CR, plot=False)
@@ -288,7 +294,7 @@ def test_standalone_stark_ramsey_limits_drives_on_the_same_output(
 
 
 def test_stark_compensation_is_applied_before_the_final_sweep(experiment: Any) -> None:
-    """The compensated sweep measures one reference and rebuilds the same corrected pulse."""
+    """Default compensation measures one reference and saves the corrected pulse settings."""
     experiment.measurement_service.root = 0.54
     experiment.calib_note.cr_params[_CR]["ramptime"] = 12.0
     result = calibrate_native_ecr(
@@ -296,8 +302,6 @@ def test_stark_compensation_is_applied_before_the_final_sweep(experiment: Any) -
         _CR,
         zx45_duration=64,
         cr_ramptime=8,
-        x180_overlap=8,
-        stark_compensation=True,
         n_shots=512,
         plot=False,
     )
@@ -317,6 +321,7 @@ def test_stark_compensation_is_applied_before_the_final_sweep(experiment: Any) -
     assert saved == result["native_ecr_calibration"]
     assert saved["zx45_duration"] == 64.0
     assert saved["ramptime"] == 8.0
+    assert saved["x180_overlap"] == 8.0
     assert saved["stark_shift"] == pytest.approx(0.007)
     assert saved["stark_shift_reference_amplitude"] == pytest.approx(0.5)
     expected_beta = -1 / (2 * np.pi * (5.0 - 5.2))
@@ -482,6 +487,21 @@ def test_calibration_requires_a_control_drag_pi_pulse(experiment: Any) -> None:
     assert experiment.measurement_service.calls == []
 
 
+def test_stark_calibration_requires_control_rabi_params(experiment: Any) -> None:
+    """Missing control Rabi calibration is reported before acquiring Ramsey data."""
+    experiment.pulse.rabi_params.clear()
+
+    with pytest.raises(
+        ValueError, match=f"Rabi parameters for {_CONTROL} are not stored"
+    ):
+        calibrate_native_ecr(
+            experiment, _CR, zx45_duration=64, cr_ramptime=8, plot=False
+        )
+
+    assert experiment.measurement_service.ramsey_calls == []
+    assert experiment.measurement_service.calls == []
+
+
 def test_saved_ecr_requires_the_saved_control_drag_parameters(experiment: Any) -> None:
     """Request recalibration if a saved XI180 parameter is missing."""
     calibrate_native_ecr(experiment, _CR, zx45_duration=64, cr_ramptime=8, plot=False)
@@ -535,6 +555,7 @@ def test_uncorrected_calibration_respects_the_shared_output_limit(
             cr_ramptime=8,
             x180_overlap=12,
             amplitude_range=[0.4, 0.5],
+            stark_compensation=False,
             plot=False,
         )
 
@@ -660,7 +681,13 @@ def test_calibration_persists_a_rebuildable_ecr(experiment: Any) -> None:
     note = experiment.calib_note
     initial_cr = dict(note.cr_params[_CR])
     result = calibrate_native_ecr(
-        experiment, _CR, zx45_duration=64, cr_ramptime=8, x180_overlap=4, plot=False
+        experiment,
+        _CR,
+        zx45_duration=64,
+        cr_ramptime=8,
+        x180_overlap=4,
+        stark_compensation=False,
+        plot=False,
     )
     assert result["root"] == pytest.approx(0.5, abs=1e-8)
     assert result["coherence_limit"] == {}
@@ -813,7 +840,9 @@ def test_default_duration_uses_the_target_amplitude(
     assert result["success"] is True
     assert result["native_ecr_calibration"]["zx45_duration"] == duration
     assert result["native_ecr_calibration"]["ramptime"] == 16.0
-    assert result["pulse_schedule"].duration == pytest.approx(2 * duration + 24.0)
+    assert result["pulse_schedule"].duration == pytest.approx(
+        2 * duration + 24.0 - 16.0
+    )
 
 
 def test_adiabatic_target_only_limits_the_initial_duration(experiment: Any) -> None:
@@ -828,6 +857,20 @@ def test_adiabatic_target_only_limits_the_initial_duration(experiment: Any) -> N
     assert result["zx45_duration"] == 80.0
     assert result["root"] == pytest.approx(0.49)
     assert result["amplitude_range"][-1] > 0.49
+
+
+def test_default_duration_accommodates_the_x180_overlap(experiment: Any) -> None:
+    """An automatically sized lobe can accommodate the overlap at a lower amplitude."""
+    rate = 1 / 36  # The adiabatic amplitude alone would imply a 6 ns lobe.
+    experiment.calib_note.cr_params[_CR]["zx_rotation_rate"] = rate
+    experiment.measurement_service.rotation_area = 1 / (8 * rate)
+
+    result = calibrate_native_ecr(experiment, _CR, cr_ramptime=0, plot=False)
+
+    assert result["success"] is True
+    assert result["zx45_duration"] == 8.0
+    assert result["duration_adjustment_count"] == 0
+    assert result["root"] == pytest.approx(1 / (8 * rate * 8), abs=1e-8)
 
 
 def test_duration_adjustment_limit_rejects_a_second_out_of_range_fit(
@@ -1052,6 +1095,7 @@ def test_unsuccessful_calibration_displays_measurements(
         plot=plot,
         amplitude_range=np.linspace(0.43, 0.50, 15),
         max_duration_adjustments=1,
+        stark_compensation=False,
     )
 
     assert result["success"] is False
@@ -1064,13 +1108,16 @@ def test_unsuccessful_calibration_displays_measurements(
     assert note.get_property(_NOTE_KEY, _CR)["cr_amplitude"] == 0.3
 
 
-@pytest.mark.parametrize("overlap", [1.0, 14.0])
+@pytest.mark.parametrize(
+    ("duration", "overlap"), [(64, 1.0), (64, 14.0), (None, float("inf"))]
+)
 def test_overlap_is_validated_before_acquisition(
-    experiment: Any, overlap: float
+    experiment: Any, duration: float | None, overlap: float
 ) -> None:
-    """Off-grid or oversized overlap fails before acquiring any sweep points."""
+    """Invalid overlap fails before acquiring Ramsey or amplitude points."""
     with pytest.raises(ValueError, match="x180_overlap"):
         calibrate_native_ecr(
-            experiment, _CR, zx45_duration=64, cr_ramptime=8, x180_overlap=overlap
+            experiment, _CR, zx45_duration=duration, cr_ramptime=8, x180_overlap=overlap
         )
+    assert experiment.measurement_service.ramsey_calls == []
     assert experiment.measurement_service.calls == []
